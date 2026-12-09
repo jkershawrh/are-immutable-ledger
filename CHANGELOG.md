@@ -8,17 +8,65 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **REST gateway maps gRPC errors to honest HTTP statuses.** An unhandled
-  `RpcError` on the write endpoints (`POST /api/entries`,
-  `POST /api/receipts`) surfaced as a generic HTTP 500, making permanently
-  rejected content (gRPC `INVALID_ARGUMENT`, e.g. above the 1 MiB content
-  limit) indistinguishable from transient failure. A client receipt spool
-  retried undeliverable entries for two weeks against those 500s, pinning
-  the spool at its byte bound and severing decision-receipt delivery
-  (observed 2026-10-29 through 2026-11-12). Status codes now map:
-  `INVALID_ARGUMENT` → 400 (with the gateway's detail message),
-  `NOT_FOUND` → 404, `ALREADY_EXISTS` → 409,
+- **Background verifier fails closed.** When the background verifier could
+  not enumerate chains (for example, its `SELECT DISTINCT entry_type`
+  timed out against a large, under-provisioned database), it logged a
+  warning and then reported `all_valid: true` with `chains_checked: 0` —
+  a vacuous green checkmark (observed in production 2026-12-09: every
+  5-minute cycle failed with `unavailable` while `are_ledger_chain_integrity_valid`
+  stayed 1). Enumeration failure now sets `all_valid: false`, surfaces a
+  new `error` field on `/verifyz`, and increments the new
+  `are_ledger_verifier_errors_total` counter. The new
+  `are_ledger_verifier_chains_checked` gauge exposes per-cycle coverage so
+  alerting can distinguish "verified N chains" from "verified nothing".
+- **Whole-chain and chain-tail deletion is now detectable.** The hash-link
+  walk detects mid-chain edits and deletions (a deleted entry's successor
+  stops linking), but deleting the tail or the entire chain left no
+  successor to fail the link check: an emptied chain verified as a
+  vacuous success with `entries_checked: 0` (observed in production
+  2026-12-09 by deleting a chain's only entry and calling
+  `VerifyChain`). Each accepted write now maintains a persisted tip anchor
+  (`are_ledger.ledger_chain_tips`) inside the same transaction, and
+  verification cross-checks walked entries against it:
+  `chain_truncated_behind_anchor` (entries missing behind the recorded
+  tip), `tip_anchor_mismatch` (tip replaced), `tip_entry_missing`
+  (anchored tip deleted), and `missing_tip_anchor` (entries exist with no
+  anchor; apply the new migration). Migration
+  `010_backfill_chain_tips.sql` backfills anchors for existing entries —
+  **apply it before deploying this build**, otherwise active chains fail
+  verification with `chain_truncated_behind_anchor` until their next
+  write refreshes the anchor.
+- **REST gateway maps gRPC errors to honest HTTP statuses on read
+  endpoints.** The write endpoints already mapped `RpcError` to honest
+  statuses; the read endpoints let it escape as a generic HTTP 500, so an
+  unknown receipt hash answered 500 instead of 404 and a strained ledger
+  answered 500 instead of 503 (observed in production 2026-12-09 on
+  `GET /api/receipts/verify`). All read endpoints (`/api/receipts/verify`,
+  `/api/entries/by-hash`, `/api/receipts/chain`, `/api/entries`,
+  `/api/summary`, `/api/chains`, `/api/verify`, `/api/verify/{type}`,
+  `/api/timeline`, `/api/drift`) now use the same mapping:
+  `INVALID_ARGUMENT` → 400, `NOT_FOUND` → 404, `ALREADY_EXISTS` → 409,
   `UNAVAILABLE`/`DEADLINE_EXCEEDED` → 503, anything else → 500.
+- **Demo compose applies all migrations.** The compose demo was missing
+  `009_legacy_writer_signature_bytes.sql` from its init mounts; it now
+  mounts migrations 009 and 010.
+
+### Added
+
+- **Database role hardening script** (`deploy/harden-roles.sql`). The
+  bootstrap admin role created by the platform image owns the ledger
+  tables and therefore holds UPDATE/DELETE/TRUNCATE on them; anyone with
+  that credential can tamper with entries directly, and it typically
+  lives in the same namespace as the application secret (observed in
+  production 2026-12-09). The script moves ownership to a `NOLOGIN`
+  `ledger_owner` role, demotes the bootstrap role to SELECT-only
+  inspection, and pins `ledger_app` to exactly the privileges the service
+  needs. Migrations run via explicit `SET ROLE ledger_owner` (break-glass)
+  instead of by default.
+- **Verifier coverage metrics**: `are_ledger_verifier_chains_checked`
+  (gauge, chains verified by the last cycle — alert when it drops to 0
+  while entries exist) and `are_ledger_verifier_errors_total` (counter,
+  verifier infrastructure failures).
 
 ## [0.2.0] — 2026-10-16
 

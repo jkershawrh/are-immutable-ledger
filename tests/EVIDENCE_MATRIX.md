@@ -2,7 +2,7 @@
 
 Status: `RED` = failing/untested | `GREEN` = passing | `YELLOW` = partial
 
-Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence.py`; this matrix tracks 102 items at the scenario level — 92 GREEN, 10 YELLOW. The YELLOW items are documented/manual or CLI coverage not yet automated: L2.04, L4.04, L7.01-L7.08)
+Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence.py`; this matrix tracks 108 items at the scenario level — 98 GREEN, 10 YELLOW. The YELLOW items are documented/manual or CLI coverage not yet automated: L2.04, L4.04, L7.01-L7.08)
 
 ---
 
@@ -33,6 +33,10 @@ Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence
 | L2.05 | VerifyChain reports entries_checked count | Count matches chain length | GREEN | tests/evidence-results.json |
 | L2.06 | GetChainTip returns latest entry for entry_type | Correct entry_id, hash, position | GREEN | tests/evidence-results.json |
 | L2.07 | VerifyChain on empty chain returns appropriate response | No error, 0 entries checked | GREEN | tests/evidence-results.json |
+| L2.08 | VerifyChain on wholly deleted chain returns chain_valid=false | Detects whole-chain deletion via persisted tip anchor | GREEN | cargo test (verify_chain_detects_whole_chain_deletion_via_anchor) |
+| L2.09 | VerifyChain on tail-deleted chain returns chain_valid=false | Detects tail deletion via persisted tip anchor | GREEN | cargo test (verify_chain_detects_tail_deletion_via_anchor) |
+| L2.10 | VerifyRecentChain flags missing anchored tip entry | Detects deleted tip before walking | GREEN | cargo test (verify_recent_chain_flags_missing_tip_entry) |
+| L2.11 | VerifyChain on entries without persisted anchor fails closed | missing_tip_anchor, not vacuous success | GREEN | cargo test (verify_chain_flags_entries_without_persisted_anchor) |
 
 ## L3: Cross-System Query
 
@@ -125,6 +129,7 @@ Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence
 | L10.03 | Large content (up to 1 MiB) accepted | Content size within limit stored | GREEN | tests/evidence-results.json |
 | L10.04 | Content exceeding max size rejected | Clear error, no partial write | GREEN | tests/evidence-results.json |
 | L10.05 | Ledger restart preserves all chains | Chains verify after restart | GREEN | tests/evidence-results.json |
+| L10.06 | Background verifier fails closed when chain enumeration errors | all_valid=false, error surfaced, chains_checked=0, metric incremented | GREEN | cargo test (verification_fails_closed_when_chain_enumeration_fails) |
 
 ## L11: Security Fundamentals
 
@@ -140,6 +145,7 @@ Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence
 | L11.08 | Health endpoint doesn't leak sensitive data | No credentials or hashes | GREEN | tests/evidence-results.json |
 | L11.09 | Direct DB INSERT requires correct hash | Wrong hash caught by VerifyEntry | GREEN | tests/evidence-results.json |
 | L11.10 | Metrics endpoint doesn't leak entry content | No entry data in metrics | GREEN | tests/evidence-results.json |
+| L11.11 | Bootstrap admin role can be demoted to inspection-only | deploy/harden-roles.sql moves ownership to NOLOGIN role | GREEN | deploy/harden-roles.sql (operator-applied) |
 
 ## L12: Adversarial / Red Team
 
@@ -274,7 +280,7 @@ Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence
 | Category | Total | Green | Yellow | Red |
 |---|---|---|---|---|
 | L1: Ledger Core | 11 | 11 | 0 | 0 |
-| L2: Chain Verification | 7 | 6 | 1 | 0 |
+| L2: Chain Verification | 11 | 10 | 1 | 0 |
 | L3: Cross-System Query | 7 | 7 | 0 | 0 |
 | L4: Identity Independence | 4 | 3 | 1 | 0 |
 | L5: OCSF Adapter | 9 | 9 | 0 | 0 |
@@ -282,8 +288,8 @@ Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence
 | L7: Proof Explorer | 8 | 0 | 8 | 0 |
 | L8: Demo Narrative | 6 | 6 | 0 | 0 |
 | L9: Live Integration | 5 | 5 | 0 | 0 |
-| L10: Resilience | 5 | 5 | 0 | 0 |
-| L11: Security | 10 | 10 | 0 | 0 |
+| L10: Resilience | 6 | 6 | 0 | 0 |
+| L11: Security | 11 | 11 | 0 | 0 |
 | L12: Adversarial | 8 | 8 | 0 | 0 |
 | L13: Kagenti Live | 5 | 5 | 0 | 0 |
 | L14: Synthetic | 4 | 4 | 0 | 0 |
@@ -294,4 +300,4 @@ Last run: tests/evidence-results.json (146/146 sub-checks GREEN in `run_evidence
 | L19: CPEX Contract | 11 | 11 | 0 | 0 |
 | L20: Signatures & Attestation | 10 | 10 | 0 | 0 |
 | L21: Signature Red Team | 5 | 5 | 0 | 0 |
-| **TOTAL** | **156** | **146** | **10** | **0** |
+| **TOTAL** | **162** | **152** | **10** | **0** |

@@ -38,14 +38,15 @@ No shared identity system required. No event format standardization required. Ea
 
 ## How It Works
 
-- **Append-only** - database constraints enforce no UPDATE/DELETE on ledger entries. Startup verification confirms permissions.
+- **Append-only** - database constraints enforce no UPDATE/DELETE on ledger entries. Startup verification confirms permissions. See `deploy/harden-roles.sql` to also demote the bootstrap admin role (which otherwise owns the tables and can tamper directly).
 - **Per-type hash chains** - each `entry_type` forms its own SHA-256 chain. Independent verification per source system.
+- **Persisted tip anchors** - every accepted write maintains a tip anchor (`are_ledger.ledger_chain_tips`) in the same transaction. The hash-link walk alone cannot detect deletion of a chain tail or of a whole chain (there is no successor left to fail the link check, and an emptied chain walks zero entries); verification cross-checks walked entries against the anchor and reports `chain_truncated_behind_anchor`, `tip_anchor_mismatch`, `tip_entry_missing`, or `missing_tip_anchor` instead of a vacuous success.
 - **Versioned canonical proof envelope** - V3 hashes commit to entry ID, metadata, content, idempotency key, input hash, optional signature/key-reference/attestation bytes, chain position, timestamp, and previous hash using length-delimited fields. Historical V2 entries remain verifiable with their original rules.
 - **Concurrent-safe** - connection pool (`deadpool-postgres`, configurable max size) with per-`entry_type` PostgreSQL advisory locks. Writes to different chains run in parallel. Integrity violations trigger exponential backoff retry (up to 10 attempts, configurable) with auto-recovery after 60 seconds.
 - **Idempotent** - optional idempotency keys prevent duplicate entries on retry; reusing a key with different content or metadata returns a conflict.
 - **Cross-system queries** - `QueryEntries` filters by agent_id, correlation_id, source_id, entry_type prefix, and time range. One query returns entries from all sources for the same agent or request.
 - **Hardened admin surface** - `/shutdownz` is disabled unless `ARE_LEDGER_SHUTDOWN_TOKEN` is set and requires a bearer token when enabled. gRPC bearer-token auth can be enabled with `ARE_LEDGER_API_TOKEN`.
-- **Health & verification** - `/healthz` for liveness, `/readyz` checks database connectivity and background chain verification result, `/verifyz` returns detailed JSON verification status. Background verifier runs every 5 minutes by default.
+- **Health & verification** - `/healthz` for liveness, `/readyz` checks database connectivity and background chain verification result, `/verifyz` returns detailed JSON verification status (including a top-level `error` field when the verifier could not run — an unverified ledger never reports green). Background verifier runs every 5 minutes by default and **fails closed**: if chain enumeration fails, `all_valid` is false and `are_ledger_chain_integrity_valid` drops to 0 rather than reporting vacuous success over zero checked chains.
 - **Proof receipts** - `IssueReceipt` writes an entry and returns its persisted proof material. `VerifyProof` validates the stored canonical hash by hash and type without knowing the entry ID. It does not verify that the asserted check actually ran or was correct.
 - **Writer evidence** - optional `writer_signature` (opaque bytes) + `signer_key_reference` (key ID, SPIFFE SVID, DID). V3 binds both into the entry hash, but the ledger does not define the signed payload, resolve the key, validate its trust chain, or verify the signature. Consumers must do that work.
 - **Attestation evidence** - optional `attestation_report` (opaque bytes such as an SGX quote, SEV-SNP report, or RATS EAT token). V3 binds the bytes into the entry hash; consumers still validate format, endorsement chain, measurements, nonce/freshness, and policy.
@@ -163,6 +164,10 @@ The service exposes Prometheus metrics at `/metrics` on `ARE_LEDGER_METRICS_PORT
 - `are_ledger_chain_verify_failure_total` — chain verification detected invalid link or hash
 - `are_outbox_publish_failure_total` — outbox HTTP publish failures
 - `are_ledger_chain_integrity_valid` — background verifier result (1 = all chains valid, 0 = failure detected)
+- `are_ledger_verifier_chains_checked` — chains checked by the last background verification cycle; **alert when this is 0 while entries exist**, because `are_ledger_chain_integrity_valid` only means something when chains were actually checked
+- `are_ledger_verifier_errors_total` — background verifier infrastructure failures (e.g. chain enumeration timing out against the database)
+
+Recommended evidence alerting on top of the raw metrics: verifier freshness (`/verifyz` `last_run` within 2× the verify interval), verifier coverage (`are_ledger_verifier_chains_checked` equals the number of distinct entry types), and tamper-drill detection latency (time from an injected deletion to `are_ledger_chain_verify_failure_total` incrementing).
 
 The standalone binary can deliver committed outbox events to an HTTP event sink. Set `ARE_LEDGER_OUTBOX_HTTP_ENDPOINT` to enable delivery, optionally set `ARE_LEDGER_OUTBOX_HTTP_BEARER_TOKEN`, and use `ARE_LEDGER_OUTBOX_HTTP_TIMEOUT_SECONDS` to override the 10-second request timeout. Each request contains the stored JSON payload plus `Idempotency-Key` (the outbox ID) and `X-Ledger-Entry-ID` headers. Successful 2xx responses mark the row `DELIVERED`; transport errors and non-2xx responses leave it `PENDING` for retry. Records are permanently marked `FAILED` after `ARE_LEDGER_OUTBOX_MAX_RETRIES` attempts (default 10) with exponential backoff. Consumers must deduplicate by `Idempotency-Key` because delivery is at least once. When the endpoint is unset, publishing is disabled and new ledger writes do not create outbox rows.
 
@@ -186,6 +191,8 @@ All configuration is via environment variables:
 | `ARE_LEDGER_SHUTDOWN_TOKEN` | *(unset)* | Bearer token for `/shutdownz` (endpoint hidden when unset) |
 
 Hash compatibility note: migration 006 labels existing rows as V2 and new rows as V3. Verification dispatches by each row's `hash_version`; unknown versions fail closed. V2 did not bind `writer_signature`, `signer_key_reference`, or `attestation_report`, so consumers requiring those properties must reject V2 receipts or re-issue evidence under V3. Do not relabel or re-hash historical rows in place.
+
+Upgrade note: builds that maintain persisted tip anchors require migration `010_backfill_chain_tips.sql` to be applied to existing databases **before** deployment. Without the backfill, chains with entries but no anchor fail full audits with `missing_tip_anchor` (fail closed: completeness cannot be proven), and stale anchor rows make active chains report `chain_truncated_behind_anchor` until their next write refreshes the anchor. The application role also needs `INSERT`/`UPDATE` on `are_ledger.ledger_chain_tips`; the migration grants it when the role exists. To demote the bootstrap database admin role from table ownership to inspection-only, run `deploy/harden-roles.sql` as a superuser.
 
 ## Security Notes
 
