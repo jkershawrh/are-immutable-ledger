@@ -219,9 +219,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
             publisher,
             config,
             chain_halted: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            chain_locks: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            chain_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         if service.publisher.is_enabled() {
             service.start_outbox_processor();
@@ -601,6 +599,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
 
         let mut after_position = start_position - 1;
         let mut entries_checked: i64 = 0;
+        let mut last_verified: Option<(Uuid, String)> = None;
 
         loop {
             let batch = self
@@ -664,12 +663,62 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 }
                 prev_hash = entry.entry_hash.clone();
                 after_position = entry.chain_position;
+                last_verified = Some((entry.entry_id, entry.entry_hash.clone()));
                 entries_checked += 1;
             }
             if (batch.len() as i64) < BATCH_SIZE {
                 break;
             }
         }
+
+        // Tip-anchor cross-check for full-chain audits. The hash-link walk
+        // above detects mid-chain edits and deletions (a deleted entry's
+        // successor stops linking). It cannot detect deletion of the chain
+        // tail or of the whole chain: with the tail gone there is no
+        // successor left to fail the link check, and an emptied chain walks
+        // zero entries and would otherwise report vacuous success. The
+        // persisted anchor closes that hole by recording what the chain was
+        // known to contain.
+        if start_entry_id.is_none() && end_entry_id.is_none() {
+            let anchor = self
+                .repo
+                .get_chain_tip_anchor(entry_type)
+                .await
+                .map_err(map_repo)?;
+            if let Some(anchor) = anchor {
+                if entries_checked != anchor.position {
+                    crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                    return Ok(VerifyChainOutput {
+                        chain_valid: false,
+                        entries_checked,
+                        first_invalid_entry_id: None,
+                        failure_reason: "chain_truncated_behind_anchor".to_string(),
+                    });
+                }
+                if last_verified.as_ref() != Some(&(anchor.entry_id, anchor.hash.clone())) {
+                    crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                    return Ok(VerifyChainOutput {
+                        chain_valid: false,
+                        entries_checked,
+                        first_invalid_entry_id: last_verified.map(|(id, _)| id),
+                        failure_reason: "tip_anchor_mismatch".to_string(),
+                    });
+                }
+            } else if entries_checked > 0 {
+                // Entries exist but no anchor was ever persisted for them:
+                // completeness cannot be proven. This happens on deployments
+                // that have not applied the chain-tip anchor backfill
+                // migration; apply it to restore provability.
+                crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                return Ok(VerifyChainOutput {
+                    chain_valid: false,
+                    entries_checked,
+                    first_invalid_entry_id: None,
+                    failure_reason: "missing_tip_anchor".to_string(),
+                });
+            }
+        }
+
         Ok(VerifyChainOutput {
             chain_valid: true,
             entries_checked,
@@ -681,6 +730,12 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
     /// Verify a fixed-size tail window of a chain. This is intended for the
     /// online background verifier; callers requiring a full audit should use
     /// `verify_chain` explicitly.
+    ///
+    /// The window is anchored on the persisted tip anchor rather than on the
+    /// current maximum entry position: if the tail of the chain has been
+    /// deleted out of band, the entries table silently shrinks and a
+    /// window derived from it would verify a shorter chain as if nothing
+    /// happened. The anchor remembers where the chain was supposed to end.
     pub async fn verify_recent_chain(
         &self,
         entry_type: &str,
@@ -691,14 +746,47 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 "max_entries must be positive".to_string(),
             ));
         }
-        let tip = match self.repo.get_chain_tip(entry_type).await {
-            Ok(tip) => tip,
-            Err(RepositoryError::NotFound) => {
-                return self.verify_chain(entry_type, None, None).await;
-            }
+        let anchor = match self.repo.get_chain_tip_anchor(entry_type).await {
+            Ok(anchor) => anchor,
             Err(error) => return Err(map_repo(error)),
         };
-        let start_position = (tip.position - max_entries + 1).max(1);
+        let Some(anchor) = anchor else {
+            // No persisted anchor: either the chain was never written or the
+            // deployment predates anchor persistence. Fall back to a full
+            // audit of whatever entries exist; a full audit flags entries
+            // without an anchor as unverifiable.
+            return self.verify_chain(entry_type, None, None).await;
+        };
+
+        // The anchored tip entry must still exist and still be the chain tip.
+        match self.repo.get_entry(anchor.entry_id).await {
+            Ok(entry) => {
+                if entry.entry_type != entry_type
+                    || entry.chain_position != anchor.position
+                    || entry.entry_hash != anchor.hash
+                {
+                    crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                    return Ok(VerifyChainOutput {
+                        chain_valid: false,
+                        entries_checked: 0,
+                        first_invalid_entry_id: Some(entry.entry_id),
+                        failure_reason: "tip_anchor_mismatch".to_string(),
+                    });
+                }
+            }
+            Err(RepositoryError::NotFound) => {
+                crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                return Ok(VerifyChainOutput {
+                    chain_valid: false,
+                    entries_checked: 0,
+                    first_invalid_entry_id: None,
+                    failure_reason: "tip_entry_missing".to_string(),
+                });
+            }
+            Err(error) => return Err(map_repo(error)),
+        }
+
+        let start_position = (anchor.position - max_entries + 1).max(1);
         let start_entry_id = if start_position == 1 {
             None
         } else {
@@ -717,7 +805,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 failure_reason: "window_start_not_found".to_string(),
             });
         }
-        self.verify_chain(entry_type, start_entry_id, Some(tip.entry_id))
+        self.verify_chain(entry_type, start_entry_id, Some(anchor.entry_id))
             .await
     }
 
@@ -890,7 +978,8 @@ mod tests {
     use crate::metrics;
     use crate::repository::InMemoryLedgerRepository;
     use crate::repository::{
-        ChainTip, EntryQuery, EntryWriteInput, LedgerEntryRecord, QueryResult, WriteResult,
+        ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput, LedgerEntryRecord, QueryResult,
+        WriteResult,
     };
     use async_trait::async_trait;
     use chrono::Utc;
@@ -1465,6 +1554,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_chain_detects_whole_chain_deletion_via_anchor() {
+        let repo = Arc::new(InMemoryLedgerRepository::default());
+        let service =
+            ImmutableLedgerService::new(Arc::clone(&repo), Arc::new(NoopEventPublisher), config());
+        for index in 0..3 {
+            service
+                .write_entry(WriteEntryInput {
+                    entry_type: "deleted.whole".to_string(),
+                    agent_id: "agent-1".to_string(),
+                    content: format!("payload-{index}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "test".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("whole-{index}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+        }
+
+        let removed = repo.test_delete_entries_for_type("deleted.whole").await;
+        assert_eq!(removed, 3);
+
+        // The chain must stay visible to enumeration via its anchor so the
+        // background verifier reaches it instead of skipping it silently.
+        let types = service.get_distinct_entry_types().await.expect("types");
+        assert!(types.contains(&"deleted.whole".to_string()));
+
+        // Without the anchor this walk finds zero entries and used to report
+        // vacuous success. The anchor must turn that into a detection.
+        let output = service
+            .verify_chain("deleted.whole", None, None)
+            .await
+            .expect("verify");
+        assert!(!output.chain_valid);
+        assert_eq!(output.entries_checked, 0);
+        assert_eq!(output.failure_reason, "chain_truncated_behind_anchor");
+    }
+
+    #[tokio::test]
+    async fn verify_chain_detects_tail_deletion_via_anchor() {
+        let repo = Arc::new(InMemoryLedgerRepository::default());
+        let service =
+            ImmutableLedgerService::new(Arc::clone(&repo), Arc::new(NoopEventPublisher), config());
+        for index in 0..5 {
+            service
+                .write_entry(WriteEntryInput {
+                    entry_type: "deleted.tail".to_string(),
+                    agent_id: "agent-1".to_string(),
+                    content: format!("payload-{index}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "test".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("tail-{index}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+        }
+
+        let removed = repo
+            .test_delete_entries_from_position("deleted.tail", 4)
+            .await;
+        assert_eq!(removed, 2);
+
+        let output = service
+            .verify_chain("deleted.tail", None, None)
+            .await
+            .expect("verify");
+        assert!(!output.chain_valid);
+        assert_eq!(output.entries_checked, 3);
+        assert_eq!(output.failure_reason, "chain_truncated_behind_anchor");
+    }
+
+    #[tokio::test]
+    async fn verify_recent_chain_flags_missing_tip_entry() {
+        let repo = Arc::new(InMemoryLedgerRepository::default());
+        let service =
+            ImmutableLedgerService::new(Arc::clone(&repo), Arc::new(NoopEventPublisher), config());
+        for index in 0..5 {
+            service
+                .write_entry(WriteEntryInput {
+                    entry_type: "missing.tip".to_string(),
+                    agent_id: "agent-1".to_string(),
+                    content: format!("payload-{index}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "test".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("missing-tip-{index}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+        }
+
+        repo.test_delete_entries_for_type("missing.tip").await;
+
+        let output = service
+            .verify_recent_chain("missing.tip", 10)
+            .await
+            .expect("verify recent");
+        assert!(!output.chain_valid);
+        assert_eq!(output.failure_reason, "tip_entry_missing");
+    }
+
+    #[tokio::test]
+    async fn verify_chain_flags_entries_without_persisted_anchor() {
+        let repo = Arc::new(InMemoryLedgerRepository::default());
+        let service =
+            ImmutableLedgerService::new(Arc::clone(&repo), Arc::new(NoopEventPublisher), config());
+        for index in 0..3 {
+            service
+                .write_entry(WriteEntryInput {
+                    entry_type: "no.anchor".to_string(),
+                    agent_id: "agent-1".to_string(),
+                    content: format!("payload-{index}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "test".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("no-anchor-{index}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+        }
+
+        assert!(repo.test_drop_tip_anchor("no.anchor").await);
+
+        // Entries that cannot be anchored cannot be proven complete.
+        let output = service
+            .verify_chain("no.anchor", None, None)
+            .await
+            .expect("verify");
+        assert!(!output.chain_valid);
+        assert_eq!(output.failure_reason, "missing_tip_anchor");
+    }
+
+    #[tokio::test]
+    async fn verify_chain_accepts_empty_never_written_chain() {
+        let service = service();
+        let output = service
+            .verify_chain("never.written", None, None)
+            .await
+            .expect("verify");
+        assert!(output.chain_valid);
+        assert_eq!(output.entries_checked, 0);
+        assert_eq!(output.failure_reason, "");
+    }
+
+    #[tokio::test]
     async fn verify_recent_chain_rejects_non_positive_window() {
         let error = service()
             .verify_recent_chain("recent.window", 0)
@@ -1573,6 +1824,14 @@ mod tests {
         }
         async fn get_chain_tip(&self, _entry_type: &str) -> Result<ChainTip, RepositoryError> {
             Err(RepositoryError::NotFound)
+        }
+        async fn get_chain_tip_anchor(
+            &self,
+            _entry_type: &str,
+        ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
+            // StaticRepo seeds raw entries without persisted anchors, so
+            // full audits of its data correctly report missing_tip_anchor.
+            Ok(None)
         }
         async fn get_entries_by_type_paged(
             &self,
@@ -1684,6 +1943,12 @@ mod tests {
             Err(self.error.clone())
         }
         async fn get_chain_tip(&self, _entry_type: &str) -> Result<ChainTip, RepositoryError> {
+            Err(self.error.clone())
+        }
+        async fn get_chain_tip_anchor(
+            &self,
+            _entry_type: &str,
+        ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
             Err(self.error.clone())
         }
         async fn get_entries_by_type_paged(
@@ -1807,6 +2072,12 @@ mod tests {
                     position: 1,
                     written_ts: Utc::now(),
                 })
+            }
+            async fn get_chain_tip_anchor(
+                &self,
+                _entry_type: &str,
+            ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
+                Ok(None)
             }
             async fn get_entries_by_type_paged(
                 &self,

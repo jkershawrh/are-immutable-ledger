@@ -61,6 +61,19 @@ pub struct ChainTip {
     pub written_ts: DateTime<Utc>,
 }
 
+/// Persisted tamper anchor for a chain. Unlike `ChainTip`, which is derived
+/// from the live entries table, the anchor is written transactionally with
+/// each accepted entry and is NOT derived from the entries afterwards. If
+/// entries are deleted out of band, the anchor keeps recording the position
+/// and hash the chain was known to have reached, so verification can detect
+/// truncation instead of silently re-deriving a shorter "tip".
+#[derive(Debug, Clone)]
+pub struct ChainTipAnchor {
+    pub entry_id: Uuid,
+    pub hash: String,
+    pub position: i64,
+}
+
 #[derive(Debug, Error, Clone)]
 pub enum RepositoryError {
     #[error("entry not found")]
@@ -124,6 +137,10 @@ pub trait LedgerRepository: Send + Sync {
     async fn get_entry(&self, entry_id: Uuid) -> Result<LedgerEntryRecord, RepositoryError>;
     async fn query_entries(&self, query: EntryQuery) -> Result<QueryResult, RepositoryError>;
     async fn get_chain_tip(&self, entry_type: &str) -> Result<ChainTip, RepositoryError>;
+    async fn get_chain_tip_anchor(
+        &self,
+        entry_type: &str,
+    ) -> Result<Option<ChainTipAnchor>, RepositoryError>;
     async fn get_entries_by_type_paged(
         &self,
         entry_type: &str,
@@ -319,6 +336,18 @@ impl LedgerRepository for InMemoryLedgerRepository {
             .ok_or(RepositoryError::NotFound)
     }
 
+    async fn get_chain_tip_anchor(
+        &self,
+        entry_type: &str,
+    ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
+        let guard = self.inner.read().await;
+        Ok(guard.chain_tips.get(entry_type).map(|tip| ChainTipAnchor {
+            entry_id: tip.entry_id,
+            hash: tip.hash.clone(),
+            position: tip.position,
+        }))
+    }
+
     async fn get_entries_by_type_paged(
         &self,
         entry_type: &str,
@@ -411,8 +440,17 @@ impl LedgerRepository for InMemoryLedgerRepository {
 
     async fn get_distinct_entry_types(&self) -> Result<Vec<String>, RepositoryError> {
         let guard = self.inner.read().await;
-        let mut types: Vec<String> = guard.ordered_by_type.keys().cloned().collect();
+        // Include chains that only exist as persisted tip anchors: a chain
+        // whose entries were deleted out of band must stay visible to the
+        // background verifier so the anchor check can flag it.
+        let mut types: Vec<String> = guard
+            .ordered_by_type
+            .keys()
+            .chain(guard.chain_tips.keys())
+            .cloned()
+            .collect();
         types.sort();
+        types.dedup();
         Ok(types)
     }
 }
@@ -468,6 +506,57 @@ fn apply_query_filters(entries: &mut Vec<LedgerEntryRecord>, query: &EntryQuery)
 
 #[cfg(test)]
 impl InMemoryLedgerRepository {
+    /// Simulates an out-of-band SQL DELETE of every entry in a chain while
+    /// leaving the persisted tip anchor in place, exactly like deleting rows
+    /// from `ledger_entries` without touching `ledger_chain_tips`.
+    /// Returns the number of entries removed.
+    pub async fn test_delete_entries_for_type(&self, entry_type: &str) -> usize {
+        self.test_delete_entries_from_position(entry_type, 1).await
+    }
+
+    /// Simulates an out-of-band SQL DELETE of the chain tail: removes every
+    /// entry at or after `position` while leaving the tip anchor in place.
+    /// Returns the number of entries removed.
+    pub async fn test_delete_entries_from_position(
+        &self,
+        entry_type: &str,
+        position: i64,
+    ) -> usize {
+        let mut g = self.inner.write().await;
+        let ids: Vec<Uuid> = match g.ordered_by_type.get(entry_type) {
+            Some(ids) => ids.clone(),
+            None => return 0,
+        };
+        let mut removed = 0;
+        for id in ids {
+            let delete = g
+                .entries
+                .get(&id)
+                .map(|entry| entry.chain_position >= position)
+                .unwrap_or(false);
+            if delete {
+                g.entries.remove(&id);
+                g.idempotency_index.retain(|_, stored_id| *stored_id != id);
+                if let Some(list) = g.ordered_by_type.get_mut(entry_type) {
+                    list.retain(|entry_id| *entry_id != id);
+                }
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Simulates a deployment that never persisted a tip anchor for existing
+    /// entries (pre-migration state): entries remain, the anchor row is gone.
+    pub async fn test_drop_tip_anchor(&self, entry_type: &str) -> bool {
+        self.inner
+            .write()
+            .await
+            .chain_tips
+            .remove(entry_type)
+            .is_some()
+    }
+
     /// Corrupts a stored entry hash (tests only).
     pub async fn test_corrupt_entry_hash(&self, entry_id: Uuid) -> bool {
         let mut g = self.inner.write().await;

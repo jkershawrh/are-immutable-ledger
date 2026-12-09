@@ -7,9 +7,9 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use super::{
-    ledger_written_payload, ChainTip, EntryQuery, EntryWriteInput, LedgerEntryRecord,
-    LedgerRepository, LedgerWrittenPayloadInput, OutboxRecord, OutboxStatus, QueryResult,
-    RepositoryError, WriteResult,
+    ledger_written_payload, ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput,
+    LedgerEntryRecord, LedgerRepository, LedgerWrittenPayloadInput, OutboxRecord, OutboxStatus,
+    QueryResult, RepositoryError, WriteResult,
 };
 use crate::crypto::{
     advisory_lock_key, canonical_entry_hash, CanonicalEntryHashInput, ENTRY_HASH_VERSION,
@@ -208,6 +208,34 @@ impl LedgerRepository for PostgresLedgerRepository {
             }
         }
 
+        // Maintain the persisted tip anchor in the same transaction as the
+        // entry. The anchor is the tamper-evidence backstop: it records the
+        // position and hash the chain reached, so out-of-band entry deletion
+        // is detectable by verification instead of silently shortening the
+        // chain. The WHERE guard keeps the anchor monotonically advancing;
+        // a same-position rewrite (only possible after out-of-band deletion)
+        // intentionally leaves the old anchor in place so the mismatch is
+        // flagged during verification.
+        if let Err(e) = tx
+            .execute(
+                "INSERT INTO are_ledger.ledger_chain_tips (
+                    entry_type, last_entry_id, last_hash, last_position, updated_ts
+                ) VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (entry_type) DO UPDATE
+                    SET last_entry_id = EXCLUDED.last_entry_id,
+                        last_hash = EXCLUDED.last_hash,
+                        last_position = EXCLUDED.last_position,
+                        updated_ts = EXCLUDED.updated_ts
+                    WHERE are_ledger.ledger_chain_tips.last_position < EXCLUDED.last_position",
+                &[&input.entry_type, &entry_id, &entry_hash, &next_position],
+            )
+            .await
+        {
+            let _ = tx.rollback().await;
+            let _ = e;
+            return Err(RepositoryError::Unavailable);
+        }
+
         tx.commit()
             .await
             .map_err(|_| RepositoryError::Unavailable)?;
@@ -355,6 +383,31 @@ impl LedgerRepository for PostgresLedgerRepository {
             position: row.get("chain_position"),
             written_ts: row.get("written_ts"),
         })
+    }
+
+    async fn get_chain_tip_anchor(
+        &self,
+        entry_type: &str,
+    ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        let row = client
+            .query_opt(
+                "SELECT last_entry_id, last_hash, last_position
+                 FROM are_ledger.ledger_chain_tips
+                 WHERE entry_type = $1",
+                &[&entry_type],
+            )
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        Ok(row.map(|row| ChainTipAnchor {
+            entry_id: row.get("last_entry_id"),
+            hash: row.get("last_hash"),
+            position: row.get("last_position"),
+        }))
     }
 
     async fn get_entries_by_type_paged(
@@ -521,7 +574,16 @@ impl LedgerRepository for PostgresLedgerRepository {
             .map_err(|_| RepositoryError::Unavailable)?;
         let rows = client
             .query(
-                "SELECT DISTINCT entry_type FROM are_ledger.ledger_entries ORDER BY entry_type",
+                // Union the persisted tip anchors: a chain whose entries were
+                // deleted out of band disappears from the entries table and
+                // would otherwise vanish from background verification
+                // entirely, even though its anchor still records that the
+                // chain existed. Enumerating the union lets the verifier
+                // reach those chains and flag them (tip_entry_missing).
+                "SELECT entry_type FROM are_ledger.ledger_entries
+                 UNION
+                 SELECT entry_type FROM are_ledger.ledger_chain_tips
+                 ORDER BY entry_type",
                 &[],
             )
             .await

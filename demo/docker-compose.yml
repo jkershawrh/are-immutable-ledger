@@ -17,6 +17,8 @@ services:
       - ../migrations/006_proof_envelope_v3.sql:/docker-entrypoint-initdb.d/07-proof-envelope-v3.sql
       - ../migrations/007_widen_entry_type.sql:/docker-entrypoint-initdb.d/08-widen-entry-type.sql
       - ../migrations/008_widen_columns.sql:/docker-entrypoint-initdb.d/09-widen-columns.sql
+      - ../migrations/009_legacy_writer_signature_bytes.sql:/docker-entrypoint-initdb.d/10-legacy-writer-signature-bytes.sql
+      - ../migrations/010_backfill_chain_tips.sql:/docker-entrypoint-initdb.d/11-backfill-chain-tips.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ledger"]
       interval: 2s
