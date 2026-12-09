@@ -31,6 +31,7 @@ def _entry():
         previous_hash="b" * 64,
         chain_position=3,
         written_ts=150,
+        idempotency_key="idem-1",
         input_hash="c" * 64,
         writer_signature=b"",
         signer_key_reference="",
@@ -105,6 +106,46 @@ def test_entries_query_forwards_unix_millisecond_window_and_input_hash(monkeypat
     assert body["entries"][0]["hash_version"] == "ARE_LEDGER_ENTRY_HASH_V3"
     assert body["next_page_token"] == "next-page"
     assert body["total_count"] == 1
+
+
+def test_entries_response_exposes_every_field_the_entry_hash_commits_to(monkeypatch):
+    """An auditor must be able to recompute entry_hash from the REST body alone.
+
+    The canonical hash (ARE_LEDGER_ENTRY_HASH_V3) commits to entry_id,
+    entry_type, agent_id, content, content_type, source_id, correlation_id,
+    idempotency_key, input_hash, writer_signature, signer_key_reference,
+    attestation_report, chain_position, written_ts and previous_hash. If the
+    gateway omits any of them, offline verification is impossible even though
+    every individual field would otherwise be public.
+    """
+    ledger = _FakeClient()
+    monkeypatch.setattr(gateway, "get_client", lambda: ledger)
+
+    response = TestClient(gateway.app).get("/api/entries")
+
+    assert response.status_code == 200
+    entry = response.json()["entries"][0]
+    for field in (
+        "entry_id",
+        "entry_type",
+        "agent_id",
+        "content",
+        "content_type",
+        "source_id",
+        "correlation_id",
+        "idempotency_key",
+        "input_hash",
+        "writer_signature",
+        "signer_key_reference",
+        "attestation_report",
+        "chain_position",
+        "written_ts",
+        "previous_hash",
+        "entry_hash",
+        "hash_version",
+    ):
+        assert field in entry, f"{field} missing from /api/entries; hash cannot be recomputed"
+    assert entry["idempotency_key"] == "idem-1"
 
 
 def test_entries_query_rejects_non_integer_time_window(monkeypatch):

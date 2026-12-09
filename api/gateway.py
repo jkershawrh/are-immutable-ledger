@@ -147,6 +147,7 @@ def _entry_to_dict(e, include_raw: bool = True):
         "previous_hash": e.previous_hash,
         "chain_position": e.chain_position,
         "written_ts": e.written_ts,
+        "idempotency_key": e.idempotency_key,
         "input_hash": e.input_hash,
         "writer_signature": e.writer_signature.hex() if e.writer_signature else "",
         "signer_key_reference": e.signer_key_reference if hasattr(e, "signer_key_reference") else "",

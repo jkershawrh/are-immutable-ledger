@@ -33,10 +33,22 @@ python3 -c "import grpc, google.protobuf" 2>/dev/null ||
 
 # ─── Signing key (path only: the sink refuses inline keys) ──────
 mkdir -p "$DEMO_DIR/keys" "$OUT"
-if [ ! -f "$DEMO_DIR/keys/ocsf-signing.pem" ]; then
+KEY_PEM="$DEMO_DIR/keys/ocsf-signing.pem"
+# ec_param_enc:named_curve is not a preference: LibreSSL (what macOS ships)
+# otherwise writes the curve's full explicit parameters, and the plugin's
+# strict PKCS#8 parser needs the `prime256v1` OID. An explicit-parameter key
+# fails at startup with "expected OBJECT IDENTIFIER, got SEQUENCE".
+if [ -f "$KEY_PEM" ] &&
+    ! openssl asn1parse -in "$KEY_PEM" 2>/dev/null | grep -q ':prime256v1'; then
+    info "existing signing key uses explicit EC parameters; regenerating it"
+    info "  (DSSE signatures made with the old key will no longer verify)"
+    rm -f "$KEY_PEM" "$DEMO_DIR/keys/ocsf-signing.pub.pem"
+fi
+if [ ! -f "$KEY_PEM" ]; then
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
-        -out "$DEMO_DIR/keys/ocsf-signing.pem" 2>/dev/null
-    openssl pkey -in "$DEMO_DIR/keys/ocsf-signing.pem" -pubout \
+        -pkeyopt ec_param_enc:named_curve \
+        -out "$KEY_PEM" 2>/dev/null
+    openssl pkey -in "$KEY_PEM" -pubout \
         -out "$DEMO_DIR/keys/ocsf-signing.pub.pem"
     ok "generated the gateway's P-256 signing key (keys/, git-ignored)"
 fi

@@ -29,9 +29,11 @@ services:
       retries: 10
 
   ledger:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
+    # Run the released image rather than compiling from source: a cold
+    # `cargo build --release` takes ~20 minutes on a 4-vCPU VM (and stalls
+    # outright if a crate download hangs) and adds nothing to the demo.
+    # Set LEDGER_IMAGE to a local tag to test an unreleased build.
+    image: ${LEDGER_IMAGE:-ghcr.io/jkershawrh/are-immutable-ledger:0.3.0}
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,15 +52,38 @@ services:
       timeout: 5s
       retries: 10
 
+  rest:
+    # The REST gateway. The ledger core speaks gRPC only; this is the HTTP
+    # surface the consumer examples in examples/consumers/ use (export,
+    # offline verify, timeline, SIEM feed). Unauthenticated mode is a
+    # local-demo affordance — set GATEWAY_API_TOKEN for anything real.
+    build:
+      context: ../..
+      dockerfile: api/Dockerfile
+    depends_on:
+      ledger:
+        condition: service_healthy
+    environment:
+      LEDGER_ENDPOINT: "ledger:19092"
+      GATEWAY_ALLOW_UNAUTHENTICATED: "true"
+      GATEWAY_HOST: "0.0.0.0"
+      GATEWAY_PORT: "28099"
+    ports:
+      - "127.0.0.1:18099:28099"
+
   # ─── Praxis-side services ──────────────────────────
   keycloak:
+    # Issuer in config/policy.yaml is http://localhost:8081, so the port must
+    # stay 8081. If something else already listens on 127.0.0.1:8081, bind the
+    # IPv6 loopback instead (localhost resolves to ::1 first on macOS):
+    #   KEYCLOAK_BIND=[::1] docker compose up -d
     image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.2.5}
     command: start-dev --import-realm --http-port=8081
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin
     ports:
-      - "127.0.0.1:8081:8081"
+      - "${KEYCLOAK_BIND:-127.0.0.1}:8081:8081"
     volumes:
       - ./keycloak:/opt/keycloak/data/import
     healthcheck:

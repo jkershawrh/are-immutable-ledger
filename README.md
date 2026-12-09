@@ -269,6 +269,15 @@ Two demos under `demo/` take the story further:
   chat walkthrough, and offline verification with per-file hashes. See
   `demo/praxis-audit/README.md`.
 
+### Consuming the evidence
+
+Writing evidence is half the job; `examples/consumers/` is the other half.
+Four standard-library scripts against the REST gateway, no SDK or gRPC install:
+export a portable bundle, verify it **offline** by recomputing the V3 entry
+hash and walking the chain links, reconstruct one incident across systems from
+a correlation id, and tail new entries into a SIEM. See
+`examples/consumers/README.md`.
+
 ## Adapters
 
 Thin bridges for existing agentic systems:

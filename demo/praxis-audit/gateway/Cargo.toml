@@ -42,6 +42,11 @@ publish = false
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
+# Vendor OpenSSL: the gateway links it transitively, and a developer machine
+# without Homebrew/openssl@3 (macOS ships only LibreSSL, no dev headers) fails
+# the build with "Could not find directory of OpenSSL installation". Building
+# the copy keeps `cargo build` self-contained.
+openssl = { version = "0.10", features = ["vendored"] }
 praxis = { package = "praxis-proxy", version = "=0.7.4" }
 praxis-core = { package = "praxis-proxy-core", version = "=0.7.4" }
 praxis-filter = { package = "praxis-proxy-filter", version = "=0.7.4" }

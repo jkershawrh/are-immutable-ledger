@@ -6,6 +6,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Consumer examples (`examples/consumers/`).** Four standard-library
+  scripts against the REST gateway — no gRPC or SDK install — covering the
+  read side of the ledger: `ledger_export.py` writes a portable evidence
+  bundle; `ledger_verify.py` verifies it **offline** by recomputing the V3
+  canonical entry hash and walking `previous_hash` links, including a
+  recorded-tip check that catches tail truncation; `ledger_trace.py`
+  reconstructs one incident across systems from a correlation id; and
+  `ledger_siem_tail.py` streams new entries as JSON lines for a SIEM.
+  Endpoint and token come from the environment (`LEDGER`, `LEDGER_TOKEN`),
+  so the scripts need no flags in a shell that has them set.
+  Verified end-to-end against real Praxis demo traffic.
+- **`rest` service in the `praxis-audit` demo stack.** The demo exposed gRPC
+  only, so consumers had no HTTP surface. The stack now runs the REST gateway
+  on `127.0.0.1:18099` (unauthenticated, local demo only).
+
+### Fixed
+
+- **`/api/entries` omitted `idempotency_key`.** The V3 entry hash commits to
+  that field, so the REST projection dropped the one value that made
+  client-side re-hashing impossible: an auditor could not verify a record
+  from the API alone. `_entry_to_dict` now includes it, and
+  `test_entries_response_exposes_every_field_the_entry_hash_commits_to`
+  pins the full hashed-field set.
+
+### Changed
+
+- **`demo/praxis-audit` runs the released ledger image** instead of
+  compiling from source (a cold `cargo build --release` is ~20 minutes on the
+  demo VM and adds nothing). Set `LEDGER_IMAGE` to test an unreleased build.
+- **The demo gateway vendors OpenSSL** and pins its toolchain
+  (`gateway/rust-toolchain.toml`), so `./run-demo.sh` builds on a machine
+  without Homebrew `openssl@3` (macOS ships LibreSSL, no dev headers) and
+  does not rebuild under a different `rustup default`.
+- **Keycloak's host bind is configurable** (`KEYCLOAK_BIND`, default
+  `127.0.0.1`). The issuer stays `http://localhost:8081` to match
+  `config/policy.yaml`; bind `[::1]` when something else owns IPv4 8081.
+
 ## [0.3.0] — 2026-12-09
 
 **Tamper evidence that fails closed.** A live red-team drill on a production

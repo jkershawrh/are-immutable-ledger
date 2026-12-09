@@ -1,0 +1,7 @@
+# Pin the toolchain the demo's gateway build is tested against. Leaving this to
+# the machine's `rustup default` means `./run-demo.sh` recompiles the whole
+# dependency graph (and can fail outright) on a developer whose default is a
+# different release.
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"

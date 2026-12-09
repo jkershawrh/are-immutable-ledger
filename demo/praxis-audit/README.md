@@ -24,6 +24,70 @@ HR MCP server (:9100)                     ▼
 Same realm, users and tools as joint-cpex, same story. What changed is that
 every receipt now comes from a record the gateway itself wrote and signed.
 
+## The business case: the same problem in every industry
+
+This demo is an HR copilot because the data is legible — salaries, SSNs, role
+gates. That is a teaching device, not the market. The same three questions
+arrive wherever an agent takes an action on its own:
+
+1. **What exactly did the agent do?** Not what the application logged — what was
+   authorised, with which arguments, at which policy line.
+2. **Under whose authority?** The human and the scoped token behind the run, not
+   the service account the agent happened to run as.
+3. **Can you prove it later to someone with no access to your systems?** The
+   question audit, legal and incident response actually ask, and the one
+   application logs cannot answer.
+
+For a regulated operator that question is an external requirement. Everywhere
+else it is an incident, a dispute, or a customer asking for proof.
+
+| Sector | What goes wrong without a proof trail |
+|---|---|
+| Financial services | Automated money movement with no defensible authorisation chain |
+| Healthcare and insurance | Agent access to patient data that cannot be reconstructed afterwards |
+| Public sector | Automated case decisions that must stay explainable years later |
+| Retail and travel | Customer-facing agents making commitments nobody can verify |
+| Software delivery | Release and config agents changing production with only mutable CI logs |
+| Manufacturing and energy | Runbook agents operating OT, where the log history *is* the accident timeline |
+| Any employer | Autonomous workflows whose only record is a vendor's mutable log |
+
+### What agents can use it for
+
+The ledger is indifferent to what the agent is. What matters is that the
+producer stamps the same identifying fields, so a later consumer can ask one
+question and get one answer.
+
+| Agent pattern | What lands in the ledger |
+|---|---|
+| Tool-calling copilot (this demo) | Every allow / deny / modify, with the policy reason and the tool arguments |
+| Multi-agent orchestration | Delegation and handoff events, with the requesting and receiving agent ids |
+| Retrieval / RAG | Which corpus documents and versions informed an answer, plus an input hash |
+| Coding and release agents | Proposed change, approver, test evidence, deploy outcome |
+| Operations / runbook agents | Restarts, config changes and remediations, in order |
+| Customer-facing agents | Commitments, escalations and refusals |
+| Finance / payment agents | Authorisation chain, amount, counterparty, policy verdict |
+| Data and model pipelines | Artifact hashes, model versions and dataset revisions |
+
+Reading the output — exporting a bundle, verifying it offline, tracing one
+correlation id, tailing decisions into a SIEM — is the other half, and has its
+own five-minute quickstart: [examples/consumers](../../examples/consumers/).
+It runs against the very records this demo writes.
+
+## Where this can be expanded to include
+
+Each step is additive; none requires throwing the demo away.
+
+| Expansion | What it adds | Who asks for it |
+|---|---|---|
+| **More event domains** | Entry types beyond tool calls: data access, model invocation, approvals, deployments | Platform teams covering more of the agent's surface |
+| **More producers** | Cloud audit feeds, CI/CD, other agent frameworks and policy gateways, all writing independently | Anyone whose incident spans more than one vendor |
+| **One correlation id everywhere** | A single id stamped by every producer, so one query joins a decision to its consequence | Incident response, customer support |
+| **Cryptographic signature checking** | Verifying the writer's DSSE signature against the key in `signer_key_reference`, not just hashing the bytes | External auditors, partners, regulators |
+| **Key custody and rotation** | Who holds the signing key, how it rotates, how verifiers discover it | Security architecture, compliance |
+| **Record-level proof receipts** | A per-entry receipt an outside party can check without receiving a whole chain | Customers, suppliers, disclosure requests |
+| **Retention beyond the live database** | Keeping old bundles verifiable after the operational store ages out | Legal hold, long-horizon audit |
+| **Analytics over evidence** | The proof explorer, dashboards and policy-tuning feedback from what the ledger actually recorded | Risk, product, policy owners |
+
 ## Who built what
 
 This demo is a joint effort across three projects, and the credit splits
