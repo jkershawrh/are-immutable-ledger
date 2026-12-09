@@ -25,7 +25,7 @@ import hmac
 import json
 import os
 import sys
-from functools import partial
+from functools import partial, wraps
 from typing import Optional
 
 import grpc
@@ -219,6 +219,26 @@ def _grpc_error_response(exc: "grpc.RpcError"):
     )
 
 
+def grpc_error_mapped(handler):
+    """Map gRPC failures raised by a read endpoint to honest HTTP statuses.
+
+    Write endpoints wrap their client calls directly; the read endpoints
+    historically let RpcErrors escape as 500s, so an unknown receipt hash
+    answered 500 instead of 404 and a strained ledger answered 500 instead
+    of 503. Applying the same mapping at the endpoint boundary keeps every
+    route honest without duplicating try/except blocks.
+    """
+
+    @wraps(handler)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await handler(*args, **kwargs)
+        except grpc.RpcError as exc:
+            return _grpc_error_response(exc)
+
+    return wrapper
+
+
 @app.post("/api/entries", status_code=201)
 async def write_entry(request: Request):
     body = await request.json()
@@ -285,6 +305,7 @@ async def issue_receipt(request: Request):
 
 
 @app.get("/api/receipts/verify")
+@grpc_error_mapped
 async def verify_proof(hash: str = Query(""), type: str = Query("")):
     if not hash or not type:
         return JSONResponse({"error": "hash and type query params required"}, status_code=400)
@@ -309,6 +330,7 @@ async def verify_proof(hash: str = Query(""), type: str = Query("")):
 
 
 @app.get("/api/entries/by-hash")
+@grpc_error_mapped
 async def get_entry_by_hash(hash: str = Query(""), type: str = Query("")):
     if not hash or not type:
         return JSONResponse({"error": "hash and type query params required"}, status_code=400)
@@ -318,6 +340,7 @@ async def get_entry_by_hash(hash: str = Query(""), type: str = Query("")):
 
 
 @app.get("/api/receipts/chain")
+@grpc_error_mapped
 async def receipt_chain(correlation_id: str = Query("")):
     if not correlation_id:
         return JSONResponse({"error": "correlation_id query param required"}, status_code=400)
@@ -333,6 +356,7 @@ async def receipt_chain(correlation_id: str = Query("")):
 
 
 @app.get("/api/entries")
+@grpc_error_mapped
 async def get_entries(
     agent_id: str = Query(""),
     entry_type: str = Query(""),
@@ -365,6 +389,7 @@ async def get_entries(
 
 
 @app.get("/api/summary")
+@grpc_error_mapped
 async def get_summary(
     entry_type: str = Query(""),
     source_id: str = Query(""),
@@ -407,6 +432,7 @@ async def get_summary(
 
 
 @app.get("/api/chains")
+@grpc_error_mapped
 async def get_chains(
     entry_type: str = Query(""), page_size: int = Query(10000)
 ):
@@ -439,6 +465,7 @@ async def get_chains(
 
 
 @app.get("/api/verify")
+@grpc_error_mapped
 async def verify_all(entry_type: str = Query("")):
     c = get_client()
     if entry_type:
@@ -461,6 +488,7 @@ async def verify_all(entry_type: str = Query("")):
 
 
 @app.get("/api/verify/{entry_type:path}")
+@grpc_error_mapped
 async def verify_chain(entry_type: str):
     c = get_client()
     v = await _run_sync(c.verify_chain, entry_type)
@@ -473,6 +501,7 @@ async def verify_chain(entry_type: str):
 
 
 @app.get("/api/timeline")
+@grpc_error_mapped
 async def get_timeline(
     correlation_id: str = Query(""),
     from_ts: Optional[int] = Query(None),
@@ -506,6 +535,7 @@ async def get_timeline(
 
 
 @app.get("/api/drift")
+@grpc_error_mapped
 async def get_drift(
     from_ts: Optional[int] = Query(None),
     to_ts: Optional[int] = Query(None),

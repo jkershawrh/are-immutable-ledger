@@ -242,3 +242,39 @@ class TestGrpcErrorMapping:
             })
         assert response.status_code == 400
         assert "exceeds max" in response.json()["error"]
+
+    def test_verify_proof_maps_unknown_hash_to_404(self, monkeypatch):
+        """GET /api/receipts/verify answers 404, not 500, for unknown hashes.
+
+        Observed in production (2026-12-09): an unknown receipt hash hit an
+        unmapped RpcError and answered 500 Internal Server Error, which
+        clients read as transient and retried forever.
+        """
+        import grpc
+
+        def raise_not_found(*args, **kwargs):
+            raise _fake_rpc_error(grpc.StatusCode.NOT_FOUND,
+                                  "no entry with that hash")
+
+        monkeypatch.setattr(gateway, "get_client",
+                            lambda: SimpleNamespace(verify_proof=raise_not_found))
+        with TestClient(gateway.app) as client:
+            response = client.get("/api/receipts/verify",
+                                  params={"hash": "f" * 64,
+                                          "type": "decision.record"})
+        assert response.status_code == 404
+        assert "no entry" in response.json()["error"]
+
+    def test_verify_chain_maps_ledger_strain_to_503(self, monkeypatch):
+        """GET /api/verify/{type} answers 503, not 500, when the ledger is
+        unavailable, so probes and clients can back off correctly."""
+        import grpc
+
+        def raise_unavailable(*args, **kwargs):
+            raise _fake_rpc_error(grpc.StatusCode.UNAVAILABLE, "pool timeout")
+
+        monkeypatch.setattr(gateway, "get_client",
+                            lambda: SimpleNamespace(verify_chain=raise_unavailable))
+        with TestClient(gateway.app) as client:
+            response = client.get("/api/verify/decision.record")
+        assert response.status_code == 503
