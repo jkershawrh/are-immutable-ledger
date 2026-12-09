@@ -574,13 +574,33 @@ impl LedgerRepository for PostgresLedgerRepository {
             .map_err(|_| RepositoryError::Unavailable)?;
         let rows = client
             .query(
-                // Union the persisted tip anchors: a chain whose entries were
-                // deleted out of band disappears from the entries table and
-                // would otherwise vanish from background verification
-                // entirely, even though its anchor still records that the
-                // chain existed. Enumerating the union lets the verifier
-                // reach those chains and flag them (tip_entry_missing).
-                "SELECT entry_type FROM are_ledger.ledger_entries
+                // Loose index scan (recursive CTE) over the entry_type index:
+                // one index probe per distinct chain instead of a full scan.
+                // A plain SELECT DISTINCT walks every row of the entries
+                // table and times out on large ledgers, which used to stall
+                // the background verifier (it now fails closed, but it
+                // should actually run). Union the persisted tip anchors:
+                // a chain whose entries were deleted out of band disappears
+                // from the entries table and would otherwise vanish from
+                // background verification entirely, even though its anchor
+                // still records that the chain existed. Enumerating the
+                // union lets the verifier reach those chains and flag them
+                // (tip_entry_missing).
+                "WITH RECURSIVE entry_types AS (
+                     (SELECT entry_type FROM are_ledger.ledger_entries
+                      ORDER BY entry_type LIMIT 1)
+                     UNION ALL
+                     SELECT (
+                         SELECT next_type.entry_type
+                         FROM are_ledger.ledger_entries next_type
+                         WHERE next_type.entry_type > entry_types.entry_type
+                         ORDER BY next_type.entry_type
+                         LIMIT 1
+                     )
+                     FROM entry_types
+                     WHERE entry_types.entry_type IS NOT NULL
+                 )
+                 SELECT entry_type FROM entry_types WHERE entry_type IS NOT NULL
                  UNION
                  SELECT entry_type FROM are_ledger.ledger_chain_tips
                  ORDER BY entry_type",
