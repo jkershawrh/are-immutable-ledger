@@ -146,7 +146,7 @@ docker run -d --name are-ledger \
 curl http://localhost:8080/readyz
 ```
 
-The server needs a reachable PostgreSQL database and nothing else — startup verifies the role can INSERT and SELECT but not UPDATE or DELETE. Pin a release tag (e.g. `ghcr.io/jkershawrh/are-immutable-ledger:0.2.0`) for reproducible deployments. Ports: gRPC `9092`, health `8080`, metrics `8083`; see the configuration table below for all `ARE_LEDGER_*` variables.
+The server needs a reachable PostgreSQL database and nothing else — startup verifies the role can INSERT and SELECT but not UPDATE or DELETE. Pin a release tag (e.g. `ghcr.io/jkershawrh/are-immutable-ledger:0.3.0`) for reproducible deployments. Ports: gRPC `9092`, health `8080`, metrics `8083`; see the configuration table below for all `ARE_LEDGER_*` variables.
 
 ### Run the demo with compose
 

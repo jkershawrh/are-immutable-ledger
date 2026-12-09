@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-09
+
+**Tamper evidence that fails closed.** A live red-team drill on a production
+deployment (2026-12-09) found three gaps in the proof story; all are closed
+and validated against live traffic on the same deployment.
+
 ### Fixed
 
 - **Background verifier fails closed.** When the background verifier could
@@ -50,9 +56,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Demo compose applies all migrations.** The compose demo was missing
   `009_legacy_writer_signature_bytes.sql` from its init mounts; it now
   mounts migrations 009 and 010.
+- **Per-chain appends are serialized in the service layer** (from
+  `10e2c70`, previously unreleased): a per-`entry_type` mutex around the
+  tip read and entry write eliminates position races between concurrent
+  writers to the same chain, complementing the database advisory locks.
+
+### Changed
+
+- **Chain enumeration uses a loose index scan** (recursive CTE, one btree
+  probe per distinct chain) instead of `SELECT DISTINCT entry_type`, which
+  walks every row and timed out on every verifier cycle against a
+  68M-entry production database. Measured: the recursive form enumerates
+  all 7 chains on that database in well under a second where the DISTINCT
+  form exceeded the 10s pool timeout.
+- **README quotes production evidence**: live traffic numbers from the
+  shared OpenShift deployment (44.85M writes / 5 invalid / 0 errors
+  through one pod in 15 days, 97% under 10ms write latency on an untuned
+  500m-CPU Postgres holding ~68M entries, zero chain-integrity retries
+  across 30M+ observations) and the 2026-12-09 tamper-drill result.
+
+### Security
+
+- **Dependency refresh**: `cargo update` clears ten RustSec advisories
+  published since the October lockfile (serde_json x3, url, rustls-webpki,
+  webpki-root-certs, pulldown-cmark x2, quinn-udp, ctutils), and the
+  frontend lockfile clears the `vite` <=6.4.3 high advisories
+  (launch-editor command execution, Vite middleware cross-origin script
+  execution, `server.fs.allow` bypass). CI's audit gates are green again.
 
 ### Added
 
+- **Audit-style ledger reads** (from `f30b691`, previously unreleased):
+  `GET /api/entries` accepts `include_content_raw=false` to omit raw
+  content bytes from responses, for consumers that only need proof
+  metadata.
 - **Database role hardening script** (`deploy/harden-roles.sql`). The
   bootstrap admin role created by the platform image owns the ledger
   tables and therefore holds UPDATE/DELETE/TRUNCATE on them; anyone with
