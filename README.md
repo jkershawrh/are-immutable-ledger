@@ -278,6 +278,12 @@ hash and walking the chain links, reconstruct one incident across systems from
 a correlation id, and tail new entries into a SIEM. See
 `examples/consumers/README.md`.
 
+The runnable quickstart — a compose stack, sample data and these tools, with
+no ledger checkout needed — lives in its own repository:
+[jkershawrh/are-ledger-quickstart](https://github.com/jkershawrh/are-ledger-quickstart).
+`examples/consumers/` remains the source for the tools; the standalone repo
+vendors them at a pinned tag.
+
 ## Adapters
 
 Thin bridges for existing agentic systems:

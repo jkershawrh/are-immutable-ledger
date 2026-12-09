@@ -6,6 +6,12 @@ scripts against a live ledger in about five minutes.
 
 Writing evidence is half the job. This directory is the other half.
 
+These scripts are also published, with a compose stack and sample data, as the
+standalone quickstart
+[jkershawrh/are-ledger-quickstart](https://github.com/jkershawrh/are-ledger-quickstart)
+— clone that if you only want to read evidence. This directory stays the
+source of truth; the standalone repo vendors it at a pinned tag.
+
 ---
 
 ## 1. The business problem

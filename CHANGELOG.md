@@ -22,6 +22,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`rest` service in the `praxis-audit` demo stack.** The demo exposed gRPC
   only, so consumers had no HTTP surface. The stack now runs the REST gateway
   on `127.0.0.1:18099` (unauthenticated, local demo only).
+- **Release workflow publishes both images.** `.github/workflows/release.yaml`
+  builds `are-immutable-ledger` (`Dockerfile`) and `are-ledger-gateway`
+  (`api/Dockerfile`) on a `v*` tag, so a consumer can run the gateway without
+  a checkout. The gateway image is what the standalone quickstart
+  ([jkershawrh/are-ledger-quickstart](https://github.com/jkershawrh/are-ledger-quickstart))
+  runs on.
 
 ### Fixed
 
