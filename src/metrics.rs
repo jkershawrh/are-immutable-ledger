@@ -46,6 +46,16 @@ lazy_static! {
         "1 if all chains passed last background verification, 0 if any failed"
     )
     .expect("register are_ledger_chain_integrity_valid");
+    pub static ref VERIFIER_CHAINS_CHECKED: IntGauge = register_int_gauge!(
+        "are_ledger_verifier_chains_checked",
+        "Chains checked by the last background verification run. Alert when this drops to 0 while entries exist: 0 means no chain was actually verified"
+    )
+    .expect("register are_ledger_verifier_chains_checked");
+    pub static ref VERIFIER_ERRORS_TOTAL: Counter = register_counter!(
+        "are_ledger_verifier_errors_total",
+        "Background verifier infrastructure failures (chain enumeration or repository errors)"
+    )
+    .expect("register are_ledger_verifier_errors_total");
 }
 
 pub fn inc_write(result: &'static str) {

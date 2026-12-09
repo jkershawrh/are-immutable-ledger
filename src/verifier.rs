@@ -16,6 +16,11 @@ pub struct VerificationStatus {
     pub last_run: DateTime<Utc>,
     pub duration_ms: u64,
     pub chain_results: Vec<ChainResult>,
+    /// Set when the verifier could not do its job at all (for example, the
+    /// chain enumeration query failed). `all_valid` is false in that case:
+    /// an unverified ledger must never report a green checkmark.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,16 +45,20 @@ pub fn spawn_background_verifier<R, P>(
     tokio::spawn(async move {
         loop {
             let start = std::time::Instant::now();
-            let chain_results = run_verification(&service, max_entries_per_chain).await;
-            let all_valid = chain_results.iter().all(|r| r.valid);
+            let (chain_results, error) = run_verification(&service, max_entries_per_chain).await;
+            // Fail closed: an empty result set only means "valid" when the
+            // enumeration itself succeeded (a genuinely empty ledger).
+            let all_valid = error.is_none() && chain_results.iter().all(|r| r.valid);
             let verification = VerificationStatus {
                 all_valid,
                 chains_checked: chain_results.len(),
                 last_run: Utc::now(),
                 duration_ms: start.elapsed().as_millis() as u64,
                 chain_results,
+                error,
             };
 
+            crate::metrics::VERIFIER_CHAINS_CHECKED.set(verification.chains_checked as i64);
             if all_valid {
                 crate::metrics::CHAIN_INTEGRITY_VALID.set(1);
                 info!(
@@ -58,10 +67,19 @@ pub fn spawn_background_verifier<R, P>(
                 );
             } else {
                 crate::metrics::CHAIN_INTEGRITY_VALID.set(0);
-                warn!(
-                    chains = verification.chains_checked,
-                    "background verification found invalid chain(s)"
-                );
+                if verification.error.is_some() {
+                    crate::metrics::VERIFIER_ERRORS_TOTAL.inc();
+                    warn!(
+                        chains = verification.chains_checked,
+                        error = verification.error.as_deref().unwrap_or_default(),
+                        "background verification failed before checking any chain"
+                    );
+                } else {
+                    warn!(
+                        chains = verification.chains_checked,
+                        "background verification found invalid chain(s)"
+                    );
+                }
             }
 
             *status.write().await = Some(verification);
@@ -73,12 +91,15 @@ pub fn spawn_background_verifier<R, P>(
 async fn run_verification<R: LedgerRepository + 'static, P: EventPublisher + 'static>(
     service: &ImmutableLedgerService<R, P>,
     max_entries_per_chain: i64,
-) -> Vec<ChainResult> {
+) -> (Vec<ChainResult>, Option<String>) {
     let entry_types = match service.get_distinct_entry_types().await {
         Ok(types) => types,
         Err(e) => {
+            // Do not swallow this into an empty, vacuously-valid result: a
+            // ledger whose chains cannot even be enumerated is unverifiable,
+            // and unverifiable must never read as valid.
             warn!("background verifier failed to get entry types: {e}");
-            return Vec::new();
+            return (Vec::new(), Some(format!("failed to get entry types: {e}")));
         }
     };
     let mut results = Vec::with_capacity(entry_types.len());
@@ -102,5 +123,129 @@ async fn run_verification<R: LedgerRepository + 'static, P: EventPublisher + 'st
         };
         results.push(result);
     }
-    results
+    (results, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use uuid::Uuid;
+
+    use super::run_verification;
+    use crate::config::AppConfig;
+    use crate::repository::{
+        ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput, LedgerEntryRecord, LedgerRepository,
+        OutboxRecord, QueryResult, RepositoryError, WriteResult,
+    };
+    use crate::service::{ImmutableLedgerService, NoopEventPublisher};
+
+    /// A repository whose every operation fails, mirroring a database that is
+    /// unreachable or timing out under load. The verifier must report that as
+    /// a failure, never as a green checkmark.
+    struct UnavailableRepository;
+
+    #[async_trait]
+    impl LedgerRepository for UnavailableRepository {
+        async fn write_entry_with_outbox(
+            &self,
+            _input: EntryWriteInput,
+        ) -> Result<WriteResult, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn get_entry(&self, _entry_id: Uuid) -> Result<LedgerEntryRecord, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn query_entries(&self, _query: EntryQuery) -> Result<QueryResult, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn get_chain_tip(&self, _entry_type: &str) -> Result<ChainTip, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn get_chain_tip_anchor(
+            &self,
+            _entry_type: &str,
+        ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn get_entries_by_type_paged(
+            &self,
+            _entry_type: &str,
+            _after_position: i64,
+            _limit: i64,
+        ) -> Result<Vec<LedgerEntryRecord>, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn find_idempotent(
+            &self,
+            _entry_type: &str,
+            _idempotency_key: &str,
+        ) -> Result<Option<LedgerEntryRecord>, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn get_entry_by_hash(
+            &self,
+            _entry_type: &str,
+            _entry_hash: &str,
+        ) -> Result<LedgerEntryRecord, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn pending_outbox(&self) -> Result<Vec<OutboxRecord>, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn mark_outbox_delivered(&self, _outbox_id: Uuid) -> Result<(), RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn increment_outbox_attempt(&self, _outbox_id: Uuid) -> Result<(), RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn mark_outbox_failed(&self, _outbox_id: Uuid) -> Result<(), RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn get_distinct_entry_types(&self) -> Result<Vec<String>, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+    }
+
+    fn test_config() -> Arc<AppConfig> {
+        Arc::new(AppConfig {
+            grpc_port: 9092,
+            health_port: 8080,
+            metrics_port: 8083,
+            max_content_size_bytes: 1_048_576,
+            db_connection_string: "postgres://local/test".to_string(),
+            outbox_http_endpoint: None,
+            outbox_http_bearer_token: None,
+            outbox_http_timeout_seconds: 10,
+            genesis_hash_input: "ARE_LEDGER_GENESIS".to_string(),
+            pool_max_size: 16,
+            chain_max_retries: 10,
+            chain_halt_recovery_seconds: 60,
+            outbox_max_retries: 10,
+            verify_interval_seconds: 0,
+            verify_max_entries_per_chain: 10_000,
+            api_token: None,
+            shutdown_token: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn verification_fails_closed_when_chain_enumeration_fails() {
+        let service = ImmutableLedgerService::new(
+            Arc::new(UnavailableRepository),
+            Arc::new(NoopEventPublisher),
+            test_config(),
+        );
+
+        let (results, error) = run_verification(&service, 10_000).await;
+        assert!(results.is_empty());
+
+        // Fail closed: no chains were checked, so all_valid must be false.
+        let all_valid = error.is_none() && results.iter().all(|r| r.valid);
+        assert!(!all_valid);
+
+        let error = error.expect("enumeration failure must surface as an error");
+        assert!(error.contains("failed to get entry types"));
+    }
 }
