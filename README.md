@@ -95,6 +95,33 @@ Benchmarked on Podman-hosted PostgreSQL 16 (single node, no tuning) using CPEX-s
 
 Raw gRPC numbers (no REST overhead): WriteEntry p50=1.7ms p99=4.3ms ~520/sec, VerifyProof p50=0.6ms p99=1.7ms ~1,400/sec.
 
+### Observed in Production (2026-12-09)
+
+Measured on a shared OpenShift deployment that has been accumulating live
+cross-system traffic since August 2026 — one gateway pod, one PostgreSQL 16
+pod capped at 500m CPU / 512MiB (deliberately untuned; the numbers below hold
+anyway):
+
+| Metric | Observed |
+|---|---|
+| Cumulative writes (single pod, 15 days) | **44.85M ok / 5 invalid / 0 errors** |
+| Sustained write rate | ~35 writes/sec average, ~80/sec peak (measured over a 5-minute window) |
+| Write latency (44.8M samples) | **97% < 10ms**, ~49% < 5ms, mean ~5ms |
+| Chain-integrity retries | **0 across 30M+ observations** (advisory-lock serialization) |
+| Storage | ~68M entries, ~150 GB, 7 chains, largest chain 50.5M entries |
+| Concurrent writer systems | 3 (governed-cognitive-loop, cascade-aap, cascade-kubernetes) appending to independent chains on one shared instance |
+| Background verification | 7 chains enumerated and verified per cycle in ~64s on the same database (bounded 10k-entry windows) |
+
+A live tamper drill on that deployment (2026-12-09) closed the loop on
+detection: an out-of-band SQL `DELETE` of a chain's entries — undetectable by
+the hash-link walk alone, and reported as a vacuous success by the previous
+build — is flagged by the tip-anchor verifier every cycle
+(`tip_entry_missing`, `are_ledger_chain_integrity_valid` drops to 0,
+`/readyz` answers 503) and remains visible until the chain is explicitly
+remediated. The chain enumeration that backs the verifier uses a loose index
+scan, because a plain `SELECT DISTINCT entry_type` against the 68M-entry
+table timed out on every cycle on this database.
+
 ### Known Scale Considerations
 
 | Concern | Current behavior | Mitigation path |
@@ -144,7 +171,7 @@ The repository keeps the proof surface close to the code:
   fleet-llm-d integration.
 - `proof-explorer/proof.py verify --all` requests stored-chain verification through the public API; `tests/run_evidence.py` also reconstructs a canonical entry hash independently.
 
-The checked-in evidence snapshot records `146/146` automated checks GREEN for the commit and environment named in that artifact. It is historical evidence, not a guarantee that the current checkout or a new deployment is green. Re-run the applicable commands below and retain the resulting commit, configuration, and environment metadata for release evidence. The matrix keeps design-level/manual items YELLOW until they are automated in `tests/run_evidence.py`.
+The checked-in evidence snapshot records `146/146` automated checks GREEN for the commit and environment named in that artifact. It is historical evidence, not a guarantee that the current checkout or a new deployment is green. Re-run the applicable commands below and retain the resulting commit, configuration, and environment metadata for release evidence. The matrix keeps design-level/manual items YELLOW until they are automated in `tests/run_evidence.py`. As of 2026-12-09 the current checkout passes `cargo test --workspace --locked` (67 tests), `cargo clippy --all-targets --all-features --locked -- -D warnings`, and the gateway contract suite (17 tests), and the scenario-level matrix stands at 152 GREEN / 10 YELLOW / 0 RED.
 
 Useful local verification commands:
 
