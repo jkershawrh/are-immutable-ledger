@@ -7,6 +7,17 @@ name: Release
 # The gateway image is what lets the standalone quickstart
 # (are-ledger-quickstart) run without a ledger checkout. Publish both from the
 # same tag so a consumer can pin one version.
+#
+# Both images are published for linux/amd64 and linux/arm64: the quickstart is
+# a laptop experience, and a single-arch image index fails to pull on Apple
+# silicon ("no image found in image index for architecture arm64") instead of
+# falling back to emulation the way a bare manifest does. Each architecture is
+# built on a native runner and the two are merged into one multi-arch index, so
+# no QEMU is involved.
+#
+# The intermediate per-architecture tags (<version>-amd64, <version>-arm64)
+# stay in the registry: they are what the merge step reads, and they are handy
+# when debugging one architecture on its own.
 
 on:
   push:
@@ -22,8 +33,19 @@ permissions:
   packages: write
 
 jobs:
-  images:
-    runs-on: ubuntu-latest
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,30 +75,71 @@ jobs:
           username: ${{ secrets.GHCR_PAT != '' && github.repository_owner || github.actor }}
           password: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
 
-      - name: Build and push REST gateway
+      # provenance: false because the per-architecture attestation manifests
+      # both claim platform unknown/unknown and collide when merged into one
+      # index. The OCI labels below carry source, version and revision.
+      - name: Build and push REST gateway (${{ matrix.arch }})
         uses: docker/build-push-action@v6
         with:
           context: .
           file: api/Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
           push: true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.version.outputs.value }}
             org.opencontainers.image.revision=${{ steps.version.outputs.sha }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:${{ steps.version.outputs.value }}
-            ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:latest
+            ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:${{ steps.version.outputs.value }}-${{ matrix.arch }}
 
-      - name: Build and push ledger service
+      - name: Build and push ledger service (${{ matrix.arch }})
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
           push: true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.version.outputs.value }}
             org.opencontainers.image.revision=${{ steps.version.outputs.sha }}
           tags: |
-            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}
-            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}-${{ matrix.arch }}
+
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_PAT != '' && github.repository_owner || github.actor }}
+          password: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image version
+        id: version
+        run: |
+          raw="${{ inputs.tag || github.ref_name }}"
+          echo "value=${raw#v}" >> "$GITHUB_OUTPUT"
+
+      # Gateway first: it is the image a consumer needs in order to read the
+      # ledger at all, so it should exist even if the ledger merge fails.
+      - name: Publish REST gateway index
+        run: |
+          docker buildx imagetools create \
+            --tag "ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:${{ steps.version.outputs.value }}" \
+            --tag "ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:latest" \
+            "ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:${{ steps.version.outputs.value }}-amd64" \
+            "ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:${{ steps.version.outputs.value }}-arm64"
+
+      - name: Publish ledger service index
+        run: |
+          docker buildx imagetools create \
+            --tag "ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}" \
+            --tag "ghcr.io/${{ github.repository }}:latest" \
+            "ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}-amd64" \
+            "ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}-arm64"
