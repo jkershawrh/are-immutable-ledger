@@ -33,7 +33,7 @@ services:
     # `cargo build --release` takes ~20 minutes on a 4-vCPU VM (and stalls
     # outright if a crate download hangs) and adds nothing to the demo.
     # Set LEDGER_IMAGE to a local tag to test an unreleased build.
-    image: ${LEDGER_IMAGE:-ghcr.io/jkershawrh/are-immutable-ledger:0.3.0}
+    image: ${LEDGER_IMAGE:-ghcr.io/jkershawrh/are-immutable-ledger:0.3.1}
     depends_on:
       postgres:
         condition: service_healthy

@@ -24,6 +24,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A repository secret named `GHCR_PAT` (scope `write:packages`) is used when
   present; it can be removed once the package settings grant this repository
   write access under *Manage Actions access*.
+- **The `praxis-audit` demo runs the 0.3.1 image.** Its compose file now pins
+  the release that ships the gateway fix, so the demo and the standalone
+  quickstart read the same service version.
 
 ## [0.3.1] — 2026-12-09
 
