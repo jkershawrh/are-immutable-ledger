@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Release images are multi-arch.** `.github/workflows/release.yaml` builds
+  `linux/amd64` and `linux/arm64` on native runners and merges them into one
+  index per image; each architecture also keeps a `<version>-<arch>` tag. A
+  single-arch *index* does not fall back to emulation the way a bare manifest
+  does, so on Apple silicon `podman pull` failed with "no image found in image
+  index for architecture arm64" — the platform the quickstart targets.
+- **Image labels name the commit that was built.** `workflow_dispatch` runs on
+  the default branch, so `github.sha` was the dispatch commit rather than the
+  tag that `actions/checkout` resolved; the workflow now reads `HEAD` after
+  checkout.
+- **Publishing can fall back to `GHCR_PAT`.** `GITHUB_TOKEN` is refused with
+  `denied: permission_denied: write_package` on a container package that is not
+  linked to its repository, and GitHub exposes no API to establish that link.
+  A repository secret named `GHCR_PAT` (scope `write:packages`) is used when
+  present; it can be removed once the package settings grant this repository
+  write access under *Manage Actions access*.
+
 ## [0.3.1] — 2026-12-09
 
 **The read side.** Export evidence, verify it offline, trace an incident across
