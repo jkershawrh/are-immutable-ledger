@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-09
+
+**The read side.** Export evidence, verify it offline, trace an incident across
+systems. This release adds the consumer tools, the REST surface the Praxis demo
+was missing, and the gateway image that lets those tools run without a
+checkout. One fix was required first: the API dropped a field the entry hash
+commits to, which made client-side verification impossible.
+
 ### Added
 
 - **Consumer examples (`examples/consumers/`).** Four standard-library
