@@ -43,23 +43,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ledger service
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          # GHCR links a package to a repository through this label. Without
-          # it the package stays unlinked and GITHUB_TOKEN cannot push to it
-          # (denied: permission_denied: write_package).
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ steps.version.outputs.value }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}
-            ghcr.io/${{ github.repository }}:latest
-
       - name: Build and push REST gateway
         uses: docker/build-push-action@v6
         with:
@@ -73,3 +56,17 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:${{ steps.version.outputs.value }}
             ghcr.io/${{ github.repository_owner }}/are-ledger-gateway:latest
+
+      - name: Build and push ledger service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.value }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.value }}
+            ghcr.io/${{ github.repository }}:latest
