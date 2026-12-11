@@ -99,7 +99,7 @@ spec:
     spec:
       containers:
         - name: gateway
-          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-ledger-gateway@sha256:8203970154658d87858e653d41ae8242c045142a998c6eddbfb93d351db156c2
+          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-ledger-gateway@sha256:ae3bada399bb4aaaca62a0db98adc968ce8581299e23fb646338be5bfeb304e2
           env:
             - name: LEDGER_GRPC_ENDPOINT
               value: "localhost:9092"
