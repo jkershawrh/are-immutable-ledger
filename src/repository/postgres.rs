@@ -217,11 +217,10 @@ impl LedgerRepository for PostgresLedgerRepository {
             correlation_id: input.correlation_id.as_deref(),
             written_ts_ms: written_ts.timestamp_millis(),
         });
-        let payload_json: Json<Value> = Json(
-            serde_json::from_str::<Value>(&outbox_payload).map_err(|e| {
+        let payload_json: Json<Value> =
+            Json(serde_json::from_str::<Value>(&outbox_payload).map_err(|e| {
                 RepositoryError::QueryFailed(format!("outbox payload is not valid JSON: {}", e))
-            })?,
-        );
+            })?);
 
         if let Err(e) = tx
             .execute(
@@ -305,9 +304,7 @@ impl LedgerRepository for PostgresLedgerRepository {
             return Err(map_db_err(e));
         }
 
-        tx.commit()
-            .await
-            .map_err(map_db_err)?;
+        tx.commit().await.map_err(map_db_err)?;
 
         let entry = LedgerEntryRecord {
             entry_id,

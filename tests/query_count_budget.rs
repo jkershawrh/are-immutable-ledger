@@ -33,10 +33,7 @@
 //!    not `RepositoryError::Unavailable`, which is what made clients retry a
 //!    query that could never finish.
 
-
-use are_immutable_ledger::repository::{
-    EntryQuery, LedgerRepository, PostgresLedgerRepository,
-};
+use are_immutable_ledger::repository::{EntryQuery, LedgerRepository, PostgresLedgerRepository};
 
 const ROWS: i64 = 2_000_000;
 /// Marks the count statement out from the page statement in
@@ -189,9 +186,7 @@ async fn total_count_is_opt_in_bounded_and_never_fails_the_page() {
     reset_statements(&client).await;
     let uncounted = page_query(&repo, false).await;
     let calls_after_uncounted = count_executions(&client).await;
-    eprintln!(
-        "uncounted page: {uncounted:?}; COUNT executions: {calls_after_uncounted}"
-    );
+    eprintln!("uncounted page: {uncounted:?}; COUNT executions: {calls_after_uncounted}");
     assert_eq!(
         calls_after_uncounted, 0,
         "an unrequested total_count must not execute a COUNT at all"
