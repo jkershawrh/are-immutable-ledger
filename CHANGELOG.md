@@ -6,8 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A paged read no longer pays for a COUNT it does not use.** `QueryEntries`
+  ran `SELECT COUNT(*)` over the whole filtered range on every page. On the
+  infra01 ledger that count measured **151.6 s** against `ledger_entries`
+  (75.7M rows / 167 GB) while the page itself took **36.6 ms**, so the count
+  alone exceeded the database's 10 s `statement_timeout`. SQLSTATE 57014 was
+  discarded by a blanket `map_err(|_| Unavailable)`, the client was told
+  `UNAVAILABLE`, and its retry of a question that could never finish produced
+  87 HTTP 500s against `gcl-app` over two days while the ledger was healthy.
+  The count is now opt-in (`include_total_count`, default false), runs under
+  its own `ARE_LEDGER_TOTAL_COUNT_TIMEOUT_MS` budget (default 2000), and its
+  absence is reported as an absent field rather than a zero. Pagination is
+  decided from one extra row instead of the count.
+- **Database errors keep their cause.** `RepositoryError` gained `Timeout`
+  (statement cancelled, normally `statement_timeout`) and `QueryFailed`
+  (SQLSTATE + message), and every query now maps through them instead of
+  collapsing to `Unavailable`. On the wire a timeout is `DEADLINE_EXCEEDED`
+  and an outage is `UNAVAILABLE` with a detail that names the repository,
+  rather than the bare word "unavailable".
+- **The ledger's own integrity check is now probed.** `ledger-core` had no
+  probes and the gateway's readiness was a TCP socket, so `/readyz` answering
+  `503 chain verification failed` every 285 s for two days was invisible.
+  `ledger-core` now has a liveness probe on `/healthz` and a readiness probe
+  on `/readyz`, and the gateway has a liveness probe. The readiness probe must
+  be applied only after the failing anchor is resolved, otherwise a correct
+  503 removes the gateway from service.
+
 ### Changed
 
+- **`total_count` is optional in the protocol.** `QueryEntriesResponse.total_count`
+  is `optional int64`: absent means "not counted", which is not zero. A caller
+  that wants it sets `include_total_count` and accepts that the count may be
+  absent if it cannot finish inside the budget.
 - **Release images are multi-arch.** `.github/workflows/release.yaml` builds
   `linux/amd64` and `linux/arm64` on native runners and merges them into one
   index per image; each architecture also keeps a `<version>-<arch>` tag. A

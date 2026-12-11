@@ -4,6 +4,7 @@ use postgres_types::Json;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::Row;
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{
@@ -17,6 +18,27 @@ use crate::crypto::{
 
 pub struct PostgresLedgerRepository {
     pool: Pool,
+}
+
+/// Translate a database error into a repository error that keeps its cause.
+///
+/// The blanket `map_err(|_| RepositoryError::Unavailable)` used throughout
+/// this file erased the cause of the failure that took paged reads down on
+/// infra01: `SELECT COUNT(*)` exceeded the database's `statement_timeout`,
+/// SQLSTATE 57014 was discarded, and clients were told the ledger was
+/// unavailable — so they retried a query that could never finish and were
+/// never told the truth. Only a failure with no server error (a broken
+/// connection, pool exhaustion) is `Unavailable` now. A cancelled statement
+/// is `Timeout`; anything else carries its SQLSTATE and message.
+fn map_db_err(err: tokio_postgres::Error) -> RepositoryError {
+    if let Some(db) = err.as_db_error() {
+        if db.code() == &SqlState::QUERY_CANCELED {
+            return RepositoryError::Timeout;
+        }
+        let message: String = db.message().chars().take(200).collect();
+        return RepositoryError::QueryFailed(format!("{} ({})", message, db.code().code()));
+    }
+    RepositoryError::Unavailable
 }
 
 impl PostgresLedgerRepository {
@@ -63,7 +85,55 @@ impl PostgresLedgerRepository {
             attempt_count: row.get("attempt_count"),
         }
     }
+
+    /// Count the rows a filter matches, inside its own statement budget.
+    ///
+    /// `SET LOCAL` needs a transaction, so the count runs in one; it only
+    /// reads, and the transaction is rolled back when the count is done.
+    /// A count that exceeds the budget surfaces as
+    /// `RepositoryError::Timeout`, which `query_entries` turns into an absent
+    /// `total_count` rather than a failed page.
+    async fn count_filtered(
+        &self,
+        client: &mut deadpool_postgres::Client,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<i64, RepositoryError> {
+        let budget_ms = total_count_budget_ms();
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {}", budget_ms))
+            .await
+            .map_err(map_db_err)?;
+        let row = tx
+            .query_one(COUNT_FILTERED_SQL, params)
+            .await
+            .map_err(map_db_err)?;
+        let count: i64 = row.get("total_count");
+        let _ = tx.rollback().await;
+        Ok(count)
+    }
 }
+
+/// Budget for an opt-in `total_count`, in milliseconds. Lowering it is always
+/// safe; the count is advisory and its absence is reported as absent.
+fn total_count_budget_ms() -> u64 {
+    std::env::var("ARE_LEDGER_TOTAL_COUNT_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(2_000)
+}
+
+const COUNT_FILTERED_SQL: &str = "SELECT COUNT(*)::BIGINT AS total_count
+                 FROM are_ledger.ledger_entries
+                 WHERE ($1::TEXT IS NULL OR entry_type LIKE ($1::TEXT || '%'))
+                   AND ($2::TEXT IS NULL OR agent_id = $2)
+                   AND ($3::TEXT IS NULL OR source_id = $3)
+                   AND ($4::TEXT IS NULL OR correlation_id = $4)
+                   AND ($5::DOUBLE PRECISION IS NULL OR written_ts >= to_timestamp($5::DOUBLE PRECISION))
+                   AND ($6::DOUBLE PRECISION IS NULL OR written_ts <= to_timestamp($6::DOUBLE PRECISION))";
 
 #[async_trait]
 impl LedgerRepository for PostgresLedgerRepository {
@@ -84,7 +154,7 @@ impl LedgerRepository for PostgresLedgerRepository {
         let lock_key = advisory_lock_key(&input.entry_type);
         tx.execute("SELECT pg_advisory_xact_lock($1::bigint)", &[&lock_key])
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
 
         let tip_row = tx
             .query_opt(
@@ -96,7 +166,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&input.entry_type],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
 
         let next_position = match &tip_row {
             None => {
@@ -148,8 +218,9 @@ impl LedgerRepository for PostgresLedgerRepository {
             written_ts_ms: written_ts.timestamp_millis(),
         });
         let payload_json: Json<Value> = Json(
-            serde_json::from_str::<Value>(&outbox_payload)
-                .map_err(|_| RepositoryError::Unavailable)?,
+            serde_json::from_str::<Value>(&outbox_payload).map_err(|e| {
+                RepositoryError::QueryFailed(format!("outbox payload is not valid JSON: {}", e))
+            })?,
         );
 
         if let Err(e) = tx
@@ -189,7 +260,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                     return Err(RepositoryError::ChainIntegrityViolation);
                 }
             }
-            return Err(RepositoryError::Unavailable);
+            return Err(map_db_err(e));
         }
 
         if input.create_outbox {
@@ -203,8 +274,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 .await
             {
                 let _ = tx.rollback().await;
-                let _ = e;
-                return Err(RepositoryError::Unavailable);
+                return Err(map_db_err(e));
             }
         }
 
@@ -232,13 +302,12 @@ impl LedgerRepository for PostgresLedgerRepository {
             .await
         {
             let _ = tx.rollback().await;
-            let _ = e;
-            return Err(RepositoryError::Unavailable);
+            return Err(map_db_err(e));
         }
 
         tx.commit()
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
 
         let entry = LedgerEntryRecord {
             entry_id,
@@ -287,13 +356,13 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&entry_id],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         row.map(|r| Self::map_row_entry(&r))
             .ok_or(RepositoryError::NotFound)
     }
 
     async fn query_entries(&self, query: EntryQuery) -> Result<QueryResult, RepositoryError> {
-        let client = self
+        let mut client = self
             .pool
             .get()
             .await
@@ -310,21 +379,26 @@ impl LedgerRepository for PostgresLedgerRepository {
             &from_seconds,
             &to_seconds,
         ];
-        let count_row = client
-            .query_one(
-                "SELECT COUNT(*)::BIGINT AS total_count
-                 FROM are_ledger.ledger_entries
-                 WHERE ($1::TEXT IS NULL OR entry_type LIKE ($1::TEXT || '%'))
-                   AND ($2::TEXT IS NULL OR agent_id = $2)
-                   AND ($3::TEXT IS NULL OR source_id = $3)
-                   AND ($4::TEXT IS NULL OR correlation_id = $4)
-                   AND ($5::DOUBLE PRECISION IS NULL OR written_ts >= to_timestamp($5::DOUBLE PRECISION))
-                   AND ($6::DOUBLE PRECISION IS NULL OR written_ts <= to_timestamp($6::DOUBLE PRECISION))",
-                &params,
-            )
-            .await
-            .map_err(|_| RepositoryError::Unavailable)?;
-        let total_count: i64 = count_row.get("total_count");
+        // The count is the expensive half of this call: it scans every row the
+        // filter matches, while the page reads `limit` rows from an index. It
+        // is therefore opt-in, and when asked for it runs under its own budget
+        // so that a slow count degrades to "not counted" instead of failing a
+        // page that was cheap to produce.
+        let total_count = if query.include_total_count {
+            match self.count_filtered(&mut client, &params).await {
+                Ok(count) => Some(count),
+                Err(RepositoryError::Timeout) => {
+                    warn!(
+                        "total_count omitted: COUNT exceeded its {}ms budget",
+                        total_count_budget_ms()
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
 
         let rows = client
             .query(
@@ -351,7 +425,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 ],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         Ok(QueryResult {
             entries: rows.iter().map(Self::map_row_entry).collect(),
             total_count,
@@ -374,7 +448,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&entry_type],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         let row = row.ok_or(RepositoryError::NotFound)?;
         Ok(ChainTip {
             entry_id: row.get("entry_id"),
@@ -402,7 +476,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&entry_type],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         Ok(row.map(|row| ChainTipAnchor {
             entry_id: row.get("last_entry_id"),
             hash: row.get("last_hash"),
@@ -432,7 +506,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&entry_type, &after_position, &limit],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         Ok(rows.iter().map(Self::map_row_entry).collect())
     }
 
@@ -455,7 +529,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&entry_type, &entry_hash],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         row.map(|r| Self::map_row_entry(&r))
             .ok_or(RepositoryError::NotFound)
     }
@@ -479,7 +553,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&entry_type, &idempotency_key],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         Ok(row.map(|r| Self::map_row_entry(&r)))
     }
 
@@ -498,7 +572,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         Ok(rows.iter().map(Self::map_outbox_row).collect())
     }
 
@@ -516,7 +590,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&outbox_id],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         if n == 0 {
             return Err(RepositoryError::NotFound);
         }
@@ -538,7 +612,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&outbox_id],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         if n == 0 {
             return Err(RepositoryError::NotFound);
         }
@@ -559,7 +633,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[&outbox_id],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         if n == 0 {
             return Err(RepositoryError::NotFound);
         }
@@ -607,7 +681,7 @@ impl LedgerRepository for PostgresLedgerRepository {
                 &[],
             )
             .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+            .map_err(map_db_err)?;
         Ok(rows.iter().map(|r| r.get("entry_type")).collect())
     }
 }

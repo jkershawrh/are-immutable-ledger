@@ -125,6 +125,20 @@ spec:
               port: 28099
             initialDelaySeconds: 15
             periodSeconds: 30
+          # Deliberately liveness only. The gateway's /healthz proves the HTTP
+          # process answers and nothing more: it does not touch ledger-core, so
+          # it cannot detect a gateway whose backend is unreachable. Making it
+          # a readiness probe would gate traffic on a check that cannot fail,
+          # which is worse than the current honest arrangement. The two-day
+          # invisibility of "chain verification failed" was on ledger-core,
+          # which now has probes of its own above.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 28099
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 4
           resources:
             requests:
               cpu: 50m
@@ -154,6 +168,34 @@ spec:
               name: grpc
             - containerPort: 8080
               name: health
+          # /healthz is "the process is up". /readyz additionally checks the
+          # database and the background chain verification, and answers
+          # 503 "chain verification failed" whenever an anchor does not match
+          # the entries. The ledger spent two days in that state with nothing
+          # surfacing it, because this container had no probes at all; the
+          # TCP-only probe on the gateway cannot see a gRPC server that
+          # answers but refuses.
+          #
+          # ORDERING: do not apply the readinessProbe until the failing anchor
+          # has been resolved. While /readyz answers 503 this pod is NotReady,
+          # which removes the gateway Service endpoints and turns an invisible
+          # integrity failure into a total read outage. The livenessProbe is
+          # safe to apply on its own.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 2
           resources:
             requests:
               cpu: 100m

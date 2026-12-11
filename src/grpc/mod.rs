@@ -120,6 +120,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static>
                 },
                 page_size: input.page_size,
                 page_token: empty_to_none(input.page_token),
+                include_total_count: input.include_total_count,
             })
             .await
             .map_err(map_err)?;
@@ -365,7 +366,13 @@ fn map_err(err: ServiceError) -> Status {
         ServiceError::NotFound => Status::not_found("not found"),
         ServiceError::InvalidArgument(message) => Status::invalid_argument(message),
         ServiceError::AlreadyExists(message) => Status::already_exists(message),
-        ServiceError::Unavailable => Status::unavailable("unavailable"),
+        // Details used to be the bare word "unavailable", which told a caller
+        // nothing about what was unavailable. Say what failed.
+        ServiceError::Unavailable => Status::unavailable("ledger repository unavailable"),
+        // A statement the database refused to finish is not an outage: report
+        // it as a deadline the server imposed so clients back off and narrow
+        // the query instead of retrying it unchanged.
+        ServiceError::Timeout(detail) => Status::deadline_exceeded(detail),
         ServiceError::Internal(message) => Status::internal(message),
     }
 }
@@ -488,6 +495,7 @@ mod tests {
                 to_ts: 0,
                 page_size: 10,
                 page_token: String::new(),
+                include_total_count: false,
             }),
         )
         .await

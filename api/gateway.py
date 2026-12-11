@@ -368,6 +368,7 @@ async def get_entries(
     page_size: int = Query(100),
     page_token: str = Query(""),
     include_content_raw: bool = Query(True),
+    include_total_count: bool = Query(False),
 ):
     c = get_client()
     kwargs = {}
@@ -378,14 +379,19 @@ async def get_entries(
     if from_ts is not None: kwargs["from_ts"] = from_ts
     if to_ts is not None: kwargs["to_ts"] = to_ts
     entries, next_token, total_count = await _run_sync(
-        c.query_page, page_size=page_size, page_token=page_token, **kwargs)
+        c.query_page, page_size=page_size, page_token=page_token,
+        include_total_count=include_total_count, **kwargs)
     return {
         "entries": [
             _entry_to_dict(e, include_raw=include_content_raw)
             for e in entries
         ],
         "next_page_token": next_token,
-        "total_count": total_count,
+        # null means the count was not requested, or the ledger could not
+        # finish it; it never means zero. Masked here as well as in the core so
+        # that a gateway running ahead of ledger-core still honours the
+        # contract it documents.
+        "total_count": total_count if include_total_count else None,
     }
 
 

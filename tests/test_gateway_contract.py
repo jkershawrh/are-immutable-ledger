@@ -99,13 +99,34 @@ def test_entries_query_forwards_unix_millisecond_window_and_input_hash(monkeypat
         "correlation_id": "corr-1",
         "from_ts": 100,
         "to_ts": 200,
+        "include_total_count": False,
     }
     assert ledger.closed is False  # singleton client is reused, not closed per-request
     body = response.json()
     assert body["entries"][0]["input_hash"] == "c" * 64
     assert body["entries"][0]["hash_version"] == "ARE_LEDGER_ENTRY_HASH_V3"
     assert body["next_page_token"] == "next-page"
-    assert body["total_count"] == 1
+    # The count is opt-in; absence is reported as null, never as 0.
+    assert body["total_count"] is None
+
+
+def test_total_count_is_only_requested_when_asked_for(monkeypatch):
+    """A paged read must not trigger a COUNT over the whole filtered range.
+
+    The count measured 151.6 s on infra01 against a 10 s statement_timeout
+    while the page took 36.6 ms, so it has to be something the caller asks
+    for, and its absence has to be visible in the response.
+    """
+    ledger = _FakeClient()
+    monkeypatch.setattr(gateway, "get_client", lambda: ledger)
+
+    response = TestClient(gateway.app).get(
+        "/api/entries?entry_type=fleet.operation.verified&include_total_count=true"
+    )
+
+    assert response.status_code == 200
+    assert ledger.query_kwargs["include_total_count"] is True
+    assert response.json()["total_count"] == 1
 
 
 def test_entries_response_exposes_every_field_the_entry_hash_commits_to(monkeypatch):

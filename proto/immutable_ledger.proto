@@ -47,12 +47,22 @@ message QueryEntriesRequest {
   int64 to_ts = 6;
   int32 page_size = 7;
   string page_token = 8;
+  // Asking for total_count costs a COUNT(*) over every row the filter
+  // matches; the page itself only reads page_size rows. On the infra01
+  // ledger that count measured 151.6 s against ledger_entries (75.7M rows)
+  // while the page took 36.6 ms, so the count alone exceeded the database's
+  // 10 s statement_timeout and every paged read came back UNAVAILABLE.
+  // Callers that walk pages should leave this false and use next_page_token.
+  bool include_total_count = 9;
 }
 
 message QueryEntriesResponse {
   repeated LedgerEntry entries = 1;
   string next_page_token = 2;
-  int64 total_count = 3;
+  // Present only when the request set include_total_count and the count
+  // finished inside the server's count budget. Absent means "not counted",
+  // which is not the same as zero.
+  optional int64 total_count = 3;
 }
 
 message VerifyEntryRequest { string entry_id = 1; }

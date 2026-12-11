@@ -96,6 +96,9 @@ pub struct QueryEntriesInput {
     pub to_ts: Option<i64>,
     pub page_size: i32,
     pub page_token: Option<String>,
+    /// Opt in to the filtered COUNT. Off by default: it is the expensive half
+    /// of the query and no current consumer reads it.
+    pub include_total_count: bool,
 }
 
 #[derive(Debug, Error)]
@@ -108,6 +111,11 @@ pub enum ServiceError {
     AlreadyExists(String),
     #[error("unavailable")]
     Unavailable,
+    /// A query the ledger accepted but could not finish inside its own
+    /// budget. Distinct from `Unavailable`: the ledger is up and will answer
+    /// smaller questions.
+    #[error("query exceeded its time budget: {0}")]
+    Timeout(String),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -439,7 +447,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
     pub async fn query_entries(
         &self,
         query: QueryEntriesInput,
-    ) -> Result<(Vec<LedgerEntryRecord>, Option<String>, i64), ServiceError> {
+    ) -> Result<(Vec<LedgerEntryRecord>, Option<String>, Option<i64>), ServiceError> {
         let size = if query.page_size <= 0 {
             100
         } else if query.page_size > 1000 {
@@ -452,6 +460,9 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
             .as_deref()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(0);
+        // Ask for one row beyond the page. Its presence is what proves a next
+        // page exists, so pagination no longer needs a COUNT over the whole
+        // filtered range just to learn where the end is.
         let result = self
             .repo
             .query_entries(EntryQuery {
@@ -461,20 +472,18 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 correlation_id: query.correlation_id,
                 from_ts_ms: query.from_ts,
                 to_ts_ms: query.to_ts,
-                limit: size,
+                limit: size + 1,
                 offset,
+                include_total_count: query.include_total_count,
             })
             .await
             .map_err(map_repo)?;
-        let page_entries = result.entries;
-        let total = result.total_count;
+        let mut page_entries = result.entries;
+        let has_more = page_entries.len() > size;
+        page_entries.truncate(size);
         let next_offset = offset + page_entries.len();
-        let next_token = if next_offset < total as usize {
-            Some(next_offset.to_string())
-        } else {
-            None
-        };
-        Ok((page_entries, next_token, total))
+        let next_token = has_more.then(|| next_offset.to_string());
+        Ok((page_entries, next_token, result.total_count))
     }
 
     pub async fn verify_entry(&self, entry_id: Uuid) -> Result<VerifyEntryOutput, ServiceError> {
@@ -950,6 +959,10 @@ fn map_repo(err: RepositoryError) -> ServiceError {
     match err {
         RepositoryError::NotFound => ServiceError::NotFound,
         RepositoryError::Unavailable => ServiceError::Unavailable,
+        RepositoryError::Timeout => ServiceError::Timeout(
+            "the database cancelled the query, normally statement_timeout".to_string(),
+        ),
+        RepositoryError::QueryFailed(detail) => ServiceError::Internal(detail),
         RepositoryError::IdempotencyConflict => ServiceError::AlreadyExists(
             "idempotency_key already used with different entry content or metadata".to_string(),
         ),
@@ -1417,13 +1430,16 @@ mod tests {
                 to_ts: None,
                 page_size: 2,
                 page_token: None,
+                include_total_count: false,
             })
             .await
             .expect("query");
-        assert_eq!(total, 3);
+        // No count unless asked: the page must not pay for a range scan.
+        assert_eq!(total, None);
         assert_eq!(page1.len(), 2);
+        assert_eq!(next.as_deref(), Some("2"));
 
-        let (page2, _, _) = service
+        let (page2, next2, _) = service
             .query_entries(QueryEntriesInput {
                 entry_type: Some("LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string()),
                 agent_id: Some("agent-x".to_string()),
@@ -1433,10 +1449,27 @@ mod tests {
                 to_ts: None,
                 page_size: 2,
                 page_token: next,
+                include_total_count: false,
             })
             .await
             .expect("query");
         assert_eq!(page2.len(), 1);
+        // The last page is the one with no extra row behind it, which is what
+        // terminates pagination now that no COUNT is involved.
+        assert_eq!(next2, None);
+
+        let (_, _, counted) = service
+            .query_entries(QueryEntriesInput {
+                entry_type: Some("LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string()),
+                agent_id: Some("agent-x".to_string()),
+                source_id: Some("ARE-A-S0-003".to_string()),
+                page_size: 2,
+                include_total_count: true,
+                ..Default::default()
+            })
+            .await
+            .expect("query");
+        assert_eq!(counted, Some(3));
     }
 
     #[tokio::test]
@@ -1482,11 +1515,12 @@ mod tests {
             .query_entries(QueryEntriesInput {
                 entry_type: Some(prefix.to_string()),
                 page_size: 10,
+                include_total_count: true,
                 ..Default::default()
             })
             .await
             .expect("query");
-        assert_eq!(total, 2);
+        assert_eq!(total, Some(2));
         assert_eq!(entries.len(), 2);
         assert!(entries
             .iter()
@@ -1819,7 +1853,7 @@ mod tests {
         async fn query_entries(&self, _query: EntryQuery) -> Result<QueryResult, RepositoryError> {
             Ok(QueryResult {
                 entries: Vec::new(),
-                total_count: 0,
+                total_count: None,
             })
         }
         async fn get_chain_tip(&self, _entry_type: &str) -> Result<ChainTip, RepositoryError> {
@@ -2061,7 +2095,7 @@ mod tests {
             ) -> Result<QueryResult, RepositoryError> {
                 Ok(QueryResult {
                     entries: Vec::new(),
-                    total_count: 0,
+                    total_count: None,
                 })
             }
             async fn get_chain_tip(&self, _entry_type: &str) -> Result<ChainTip, RepositoryError> {

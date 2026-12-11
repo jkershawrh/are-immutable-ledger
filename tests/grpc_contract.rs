@@ -107,11 +107,12 @@ async fn ig006_grpc_contract_smoke() {
             to_ts: 0,
             page_size: 10,
             page_token: String::new(),
+            include_total_count: true,
         })
         .await
         .expect("query")
         .into_inner();
-    assert_eq!(query.total_count, 1);
+    assert_eq!(query.total_count, Some(1));
     assert_eq!(query.entries.len(), 1);
     assert_eq!(query.entries[0].hash_version, ENTRY_HASH_VERSION);
 

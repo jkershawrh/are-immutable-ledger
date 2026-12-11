@@ -71,8 +71,12 @@ class LedgerClient:
 
     def query_page(self, *, agent_id="", entry_type="", source_id="",
                    correlation_id="", from_ts=0, to_ts=0,
-                   page_size=100, page_token=""):
-        """Single-page query — returns (entries, next_page_token, total_count)."""
+                   page_size=100, page_token="", include_total_count=False):
+        """Single-page query — returns (entries, next_page_token, total_count).
+
+        `total_count` is None unless `include_total_count=True`, because
+        counting the matched range costs a scan the page does not need.
+        """
         req = pb.QueryEntriesRequest(
             agent_id=agent_id,
             entry_type=entry_type,
@@ -82,9 +86,11 @@ class LedgerClient:
             to_ts=to_ts,
             page_size=page_size,
             page_token=page_token,
+            include_total_count=include_total_count,
         )
         resp = self._call(self.stub.QueryEntries, req)
-        return list(resp.entries), resp.next_page_token, resp.total_count
+        total_count = resp.total_count if resp.HasField("total_count") else None
+        return list(resp.entries), resp.next_page_token, total_count
 
     def verify_entry(self, entry_id):
         return self._call(self.stub.VerifyEntry, pb.VerifyEntryRequest(entry_id=entry_id))

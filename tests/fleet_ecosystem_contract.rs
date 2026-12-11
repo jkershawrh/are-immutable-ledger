@@ -130,11 +130,12 @@ async fn core_four_entries_are_correlated_receipted_and_chain_verifiable() {
         .query_entries(QueryEntriesInput {
             correlation_id: Some(correlation_id.to_string()),
             page_size: 10,
+            include_total_count: true,
             ..QueryEntriesInput::default()
         })
         .await
         .expect("query correlated ecosystem entries");
-    assert_eq!(total_count, 4);
+    assert_eq!(total_count, Some(4));
     assert_eq!(timeline.len(), 4);
     assert!(next_page.is_none());
     assert!(timeline

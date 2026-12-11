@@ -78,8 +78,21 @@ pub struct ChainTipAnchor {
 pub enum RepositoryError {
     #[error("entry not found")]
     NotFound,
+    /// The database could not be reached at all: pool exhaustion, a broken
+    /// connection, or a server that is down.
     #[error("repository unavailable")]
     Unavailable,
+    /// The database cancelled the statement, normally because it exceeded
+    /// statement_timeout. The ledger is up and the query was answered
+    /// refused, which is a different fact from "unavailable" and must not be
+    /// reported as one.
+    #[error("repository query timed out")]
+    Timeout,
+    /// The database rejected the statement for a reason that is not a
+    /// connectivity failure. Carries the SQLSTATE and message so the cause
+    /// survives to the caller instead of collapsing into "unavailable".
+    #[error("repository query failed: {0}")]
+    QueryFailed(String),
     #[error("chain integrity violation")]
     ChainIntegrityViolation,
     #[error("idempotency key conflict")]
@@ -118,14 +131,21 @@ pub struct EntryQuery {
     pub correlation_id: Option<String>,
     pub from_ts_ms: Option<i64>,
     pub to_ts_ms: Option<i64>,
+    /// Rows to return. The service asks for `page_size + 1` so that
+    /// pagination can be decided from the extra row instead of a count.
     pub limit: usize,
     pub offset: usize,
+    /// When false the repository must not COUNT the filtered range;
+    /// `QueryResult::total_count` is then `None`. Defaults to false because
+    /// the count is the expensive half of the query.
+    pub include_total_count: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct QueryResult {
     pub entries: Vec<LedgerEntryRecord>,
-    pub total_count: i64,
+    /// `None` means "not counted", not zero.
+    pub total_count: Option<i64>,
 }
 
 #[async_trait]
@@ -322,7 +342,7 @@ impl LedgerRepository for InMemoryLedgerRepository {
             .collect();
         Ok(QueryResult {
             entries,
-            total_count,
+            total_count: query.include_total_count.then_some(total_count),
         })
     }
 
