@@ -13,9 +13,13 @@ spec:
   accessModes:
     - ReadWriteOnce
   storageClassName: ocs-storagecluster-ceph-rbd
+  # 200Gi matches the live claim (measured 2026-12-11). The manifest said 1Gi
+  # while the live volume is 200Gi; a PVC cannot be shrunk, so the old value
+  # made `oc apply -f` fail with "field can not be less than previous value"
+  # before it reached any other resource.
   resources:
     requests:
-      storage: 1Gi
+      storage: 200Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
