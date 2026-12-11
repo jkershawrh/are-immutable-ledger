@@ -33,6 +33,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on `/readyz`, and the gateway has a liveness probe. The readiness probe must
   be applied only after the failing anchor is resolved, otherwise a correct
   503 removes the gateway from service.
+- **An `entry_type` prefix is indexable.** `entry_type LIKE '<prefix>%'` could
+  not use a btree under a non-C collation, so any prefix matching nothing fell
+  back to a sequential scan of `ledger_entries`: cost 8,466,759 over 167 GB,
+  cancelled at the 10 s `statement_timeout` and returned as a 503. A mistyped
+  entry type was enough to trigger it. Migration 011 adds
+  `idx_ledger_entry_type_ts_position` on
+  `(entry_type varchar_pattern_ops, written_ts, chain_position)`; the plan
+  cost drops to 8.60 and the failing request answers in 7 ms. It is subject to
+  the same `varchar`/`text` opclass question as any prefix index, which is why
+  the opclass was confirmed against a 2M-row clone instead of assumed.
 
 ### Changed
 
