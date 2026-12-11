@@ -145,13 +145,13 @@ spec:
             failureThreshold: 4
           resources:
             requests:
-              cpu: 50m
-              memory: 64Mi
-            limits:
               cpu: 250m
-              memory: 128Mi
+              memory: 2Gi
+            limits:
+              cpu: 500m
+              memory: 4Gi
         - name: ledger-core
-          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-immutable-ledger@sha256:7351b19025b6a7d897890a64f3066121aad60c52f18492ed7eb315504a325ec9
+          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-immutable-ledger@sha256:6e3b75434eb28c41428e33a1ea81c883a51c1bbae7d4bba07c91e8256f383946
           env:
             - name: DATABASE_URL
               valueFrom:
