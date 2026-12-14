@@ -109,15 +109,21 @@ spec:
               value: "28099"
             - name: GATEWAY_HOST
               value: "0.0.0.0"
-            # The gateway writes ledger evidence and refuses to start without
-            # this. Create the Secret before applying:
+            # The live gateway runs unauthenticated behind the cluster's edge
+            # Route, with GATEWAY_ALLOW_UNAUTHENTICATED set below. It does NOT
+            # read GATEWAY_API_TOKEN: no ledger-gateway-auth Secret exists in
+            # the namespace, so declaring it here would leave the pod unable to
+            # start (CreateContainerConfigError) and `oc apply` would turn a
+            # healthy deployment into an outage. To enable authentication,
+            # create the Secret first:
             #   oc create secret generic ledger-gateway-auth \
             #     --from-literal=api-token="$(openssl rand -hex 32)"
-            - name: GATEWAY_API_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: ledger-gateway-auth
-                  key: api-token
+            # then add GATEWAY_API_TOKEN from it and drop the unauthenticated
+            # flag in the same change.
+            - name: GATEWAY_WORKERS
+              value: "4"
+            - name: GATEWAY_ALLOW_UNAUTHENTICATED
+              value: "true"
           ports:
             - containerPort: 28099
               name: http
@@ -167,6 +173,33 @@ spec:
               value: "9092"
             - name: ARE_LEDGER_HEALTH_PORT
               value: "8080"
+            # Kafka is not used by this deployment; the live ledger-core still
+            # carries these placeholders because its config loader wants the
+            # variables present.
+            - name: ARE_LEDGER_KAFKA_BOOTSTRAP_SERVERS
+              value: "unused"
+            - name: ARE_LEDGER_KAFKA_SASL_USERNAME
+              value: "unused"
+            - name: ARE_LEDGER_KAFKA_SASL_PASSWORD
+              value: "unused"
+            # Chain verification every 5 minutes over at most 10k entries per
+            # chain. This is the workload that OOMKilled ledger-core on
+            # 2026-12-13 (exit 137, after 34h45m) at the old 256Mi limit. Note
+            # the limits of that evidence: memory.peak is per container
+            # instance and resets on restart, so the reading available
+            # afterwards (189,100,032 B over 29h) is the post-restart peak, not
+            # the footprint that hit the limit. All we know about the OOM
+            # itself is that it reached at least 256Mi. 512Mi is twice the
+            # limit that failed, and 2.7x the longest steady-state peak
+            # measured since.
+            - name: ARE_LEDGER_VERIFY_INTERVAL_SECONDS
+              value: "300"
+            - name: ARE_LEDGER_VERIFY_MAX_ENTRIES_PER_CHAIN
+              value: "10000"
+            - name: GATEWAY_ALLOW_UNAUTHENTICATED
+              value: "true"
+            - name: GATEWAY_WORKERS
+              value: "4"
           ports:
             - containerPort: 9092
               name: grpc
@@ -206,51 +239,13 @@ spec:
               memory: 128Mi
             limits:
               cpu: 500m
-              memory: 256Mi
-        - name: tls-proxy
-          image: docker.io/nginxinc/nginx-unprivileged@sha256:0ae19f15f7aac55c1c6d3019009d7d5a83ad1ee2af90ad9f04a89aaab0baf85b
-          ports:
-            - containerPort: 8443
-              name: https
-          readinessProbe:
-            tcpSocket:
-              port: 8443
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
-          volumeMounts:
-            - name: tls-proxy-config
-              mountPath: /etc/nginx/conf.d/default.conf
-              subPath: default.conf
-              readOnly: true
-            - name: tls-proxy-config
-              mountPath: /etc/nginx/nginx.conf
-              subPath: nginx.conf
-              readOnly: true
-            - name: serving-cert
-              mountPath: /var/run/secrets/ledger-tls
-              readOnly: true
-      volumes:
-        - name: tls-proxy-config
-          configMap:
-            name: ledger-tls-proxy
-        - name: serving-cert
-          secret:
-            secretName: ledger-gateway-serving-cert
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: ledger-gateway
   namespace: immutable-ledger
-  annotations:
-    service.beta.openshift.io/serving-cert-secret-name: ledger-gateway-serving-cert
 spec:
   selector:
     app: ledger-gateway
@@ -258,9 +253,6 @@ spec:
     - port: 28099
       targetPort: 28099
       name: http
-    - port: 443
-      targetPort: 8443
-      name: https
 ---
 apiVersion: v1
 kind: Service
@@ -275,52 +267,17 @@ spec:
       targetPort: 9092
       name: grpc
 ---
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: ledger-tls-proxy
-  namespace: immutable-ledger
-data:
-  nginx.conf: |
-    pid /tmp/nginx.pid;
-    worker_processes 1;
-    error_log /dev/stderr notice;
-
-    events {
-      worker_connections 256;
-    }
-
-    http {
-      include /etc/nginx/mime.types;
-      default_type application/octet-stream;
-      access_log /dev/stdout;
-      include /etc/nginx/conf.d/*.conf;
-    }
-  default.conf: |
-    server {
-      listen 8443 ssl;
-      server_name _;
-      ssl_certificate /var/run/secrets/ledger-tls/tls.crt;
-      ssl_certificate_key /var/run/secrets/ledger-tls/tls.key;
-      ssl_protocols TLSv1.2 TLSv1.3;
-      client_max_body_size 10m;
-
-      location / {
-        proxy_pass http://127.0.0.1:28099;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Request-ID $http_x_request_id;
-        proxy_connect_timeout 5s;
-        proxy_read_timeout 35s;
-        proxy_send_timeout 35s;
-      }
-    }
----
+# Edge termination: the Route terminates TLS and forwards plain HTTP to the
+# gateway Service (28099). The manifest used to describe a reencrypt posture
+# with an in-pod nginx `tls-proxy` sidecar, a `ledger-tls-proxy` ConfigMap, a
+# Service https port and a serving-cert Secret. None of that was ever applied;
+# the live Route is edge, and the sidecar/ConfigMap/Secret do not exist. They
+# are removed here so `oc apply` describes what actually runs instead of
+# creating a second Route and an unused TLS stack.
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: ledger-gateway
+  name: ledger-gateway-https
   namespace: immutable-ledger
 spec:
   to:
@@ -328,7 +285,9 @@ spec:
     name: ledger-gateway
     weight: 100
   port:
-    targetPort: https
+    targetPort: http
   tls:
-    termination: reencrypt
-    insecureEdgeTerminationPolicy: Redirect
+    termination: edge
+    # No insecureEdgeTerminationPolicy: the live Route carries the default
+    # (Allow). Setting Redirect here would silently start upgrading plain-HTTP
+    # callers on apply, which is a behaviour change rather than a no-op.
