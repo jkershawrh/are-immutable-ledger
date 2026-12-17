@@ -59,7 +59,9 @@ def build_bundle(entries, total_count, endpoint, filters, token_present):
         },
         "server_total_count": total_count,
         "entry_count": len(entries),
-        "complete": len(entries) == total_count,
+        # Only a server-reported total can certify completeness. A caller that
+        # declined the count gets None here, and None is not "yes".
+        "complete": total_count is not None and len(entries) == total_count,
         "chains": summary,
         "entries": entries,
     }
@@ -113,7 +115,7 @@ def main(argv=None):
 
     print(f"wrote {args.out}")
     print(f"  entries          {len(entries)} (server reported {total})")
-    print(f"  complete         {'yes' if bundle['complete'] else 'NO - window moved or capped'}")
+    print(f"  complete         {'yes' if bundle['complete'] else 'NO - window moved, capped, or server reported no total'}")
     for entry_type, info in bundle["chains"].items():
         flag = "" if info["contiguous"] else "  <-- positions have gaps"
         print(

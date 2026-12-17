@@ -20,6 +20,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its own `ARE_LEDGER_TOTAL_COUNT_TIMEOUT_MS` budget (default 2000), and its
   absence is reported as an absent field rather than a zero. Pagination is
   decided from one extra row instead of the count.
+- **Consumers ask for that count, or admit they do not have one.** Making the
+  count opt-in silently broke both consumers of the field. `cascade-audit`
+  (schedule `*/10`) has not completed a run since 2026-12-11T22:14:44Z: every
+  attempt now dies on `audit incomplete: missing or malformed total_count`,
+  because it never sent `include_total_count`. The shared consumer helper had
+  the quieter version of the same defect — `examples/consumers/_common.py`
+  substituted `len(entries)` for an answer the server never gave, so
+  `ledger_export.py` wrote `"complete": true` into every bundle by
+  construction. The helper now requests `include_total_count=true`, raises
+  `LedgerContractError` when the server declines rather than inventing a
+  number, and returns `None` (never zero, never a guess) when a caller opts
+  out; `ledger_siem_tail.py` opts out because a tail never claims completeness.
+  Measured on infra01 for `decision.record` over a 15-minute window:
+  `total_count: null` in 1.68 s without the flag, `total_count: 148` in 2.84 s
+  with it.
 - **Database errors keep their cause.** `RepositoryError` gained `Timeout`
   (statement cancelled, normally `statement_timeout`) and `QueryFailed`
   (SQLSTATE + message), and every query now maps through them instead of

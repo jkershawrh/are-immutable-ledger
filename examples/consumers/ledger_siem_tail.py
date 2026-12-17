@@ -80,6 +80,9 @@ def main(argv=None):
                 from_ts=cursor_ms,
                 entry_type=args.entry_type,
                 source_id=args.source_id,
+                # A tail never claims completeness, so it must not pay for the
+                # COUNT that a completeness claim needs.
+                include_total_count=False,
             )
         except Exception as exc:  # keep the feed alive through transient errors
             print(f"# poll failed: {exc}", file=sys.stderr)

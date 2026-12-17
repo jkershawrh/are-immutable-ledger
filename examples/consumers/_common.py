@@ -7,7 +7,9 @@ Two things matter here and both are deliberately explicit:
 
 * ``fetch_all_entries`` walks the REST pagination contract and returns the
   server's own ``total_count`` alongside the entries, so callers can detect a
-  short read instead of silently trusting what they collected.
+  short read instead of silently trusting what they collected. The count is
+  opt-in on the gateway, so the helper asks for it explicitly and raises rather
+  than inventing a number when the answer is absent.
 * ``canonical_entry_hash`` reimplements the ledger's V3 entry hash
   (``src/crypto/mod.rs``). That is what makes offline verification possible:
   given the JSON ``GET /api/entries`` returns, you can recompute the digest the
@@ -70,6 +72,15 @@ class LedgerError(RuntimeError):
         self.body = body
 
 
+class LedgerContractError(RuntimeError):
+    """Raised when the gateway answers 200 but omits a field the contract promises.
+
+    A missing ``total_count`` used to be papered over with the number of
+    entries collected, which made every completeness check downstream pass by
+    construction. Absence is a fact about the read, not a zero, so it fails here.
+    """
+
+
 def fetch_json(endpoint: str, path: str, params=None, token: str = ""):
     """GET ``endpoint + path`` and decode JSON, surfacing HTTP errors as-is."""
     url = endpoint.rstrip("/") + path
@@ -92,6 +103,7 @@ def fetch_all_entries(
     token: str = "",
     page_size: int = 500,
     max_entries: int = 0,
+    include_total_count: bool = True,
     **filters,
 ):
     """Collect every entry matching ``filters``.
@@ -100,20 +112,44 @@ def fetch_all_entries(
     reported for the same filter, so ``len(entries) != total_count`` is a real
     signal that the export is incomplete (a page failed, the ledger moved under
     a time-bounded window, or a cap was hit).
+
+    The gateway only executes that COUNT when ``include_total_count`` is asked
+    for, because it is expensive over a wide range: 151.6 s measured against
+    infra01 for one unbounded filter, versus 36.6 ms for the page itself. This
+    helper therefore asks on every page and never substitutes ``len(entries)``
+    for the answer -- a fabricated total makes every downstream completeness
+    check pass by construction.
+
+    When the server declines to report a total (it may degrade a count that
+    exceeds its own budget to ``null``) this raises ``LedgerContractError``.
+    Narrow the window, or pass ``include_total_count=False`` if you genuinely do
+    not need completeness: the total is then ``None``, never zero and never a
+    guess.
     """
     entries = []
     page_token = ""
     total = None
     while True:
-        body = fetch_json(
-            endpoint,
-            "/api/entries",
-            params={**filters, "page_size": page_size, "page_token": page_token},
-            token=token,
-        )
-        entries.extend(body["entries"])
-        if total is None:
-            total = body.get("total_count", 0)
+        params = {**filters, "page_size": page_size, "page_token": page_token}
+        if include_total_count:
+            params["include_total_count"] = "true"
+        body = fetch_json(endpoint, "/api/entries", params=params, token=token)
+        page = body.get("entries")
+        if not isinstance(page, list):
+            raise LedgerContractError("gateway response has no entries list")
+        entries.extend(page)
+        if include_total_count:
+            reported = body.get("total_count")
+            if type(reported) is not int or reported < 0:
+                raise LedgerContractError(
+                    "gateway reported no usable total_count for this filter "
+                    f"(got {reported!r}); the server may have declined a count "
+                    "that exceeded its budget. Narrow the time window, or pass "
+                    "include_total_count=False and accept that completeness "
+                    "cannot be checked"
+                )
+            if total is None:
+                total = reported
         page_token = body.get("next_page_token", "")
         if not page_token:
             break
@@ -121,7 +157,7 @@ def fetch_all_entries(
             break
     if max_entries:
         entries = entries[:max_entries]
-    return entries, (total if total is not None else len(entries))
+    return entries, total
 
 
 def _field(name: str, value: bytes) -> bytes:
