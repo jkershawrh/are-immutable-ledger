@@ -113,6 +113,7 @@ async fn ig006_grpc_contract_smoke() {
             page_token: String::new(),
             include_total_count: true,
             order: String::new(),
+            omit_content: false,
         })
         .await
         .expect("query")

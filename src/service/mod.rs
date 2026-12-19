@@ -102,6 +102,8 @@ pub struct QueryEntriesInput {
     /// Sort direction: `Asc` (default) keeps the backward-compatible
     /// oldest-first order; `Desc` returns recent entries first.
     pub order: crate::repository::QueryOrder,
+    /// When true the page's entries carry empty content.
+    pub omit_content: bool,
 }
 
 #[derive(Debug, Error)]
@@ -479,6 +481,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 offset,
                 include_total_count: query.include_total_count,
                 order: query.order,
+                omit_content: query.omit_content,
             })
             .await
             .map_err(map_repo)?;
@@ -1440,6 +1443,7 @@ mod tests {
                 page_token: None,
                 include_total_count: false,
                 order: crate::repository::QueryOrder::Asc,
+                omit_content: false,
             })
             .await
             .expect("query");
@@ -1460,6 +1464,7 @@ mod tests {
                 page_token: next,
                 include_total_count: false,
                 order: crate::repository::QueryOrder::Asc,
+                omit_content: false,
             })
             .await
             .expect("query");
@@ -1516,6 +1521,7 @@ mod tests {
                 page_token: None,
                 include_total_count: false,
                 order: crate::repository::QueryOrder::Asc,
+                omit_content: false,
             })
             .await
             .expect("asc query");
@@ -1532,6 +1538,7 @@ mod tests {
                 page_token: None,
                 include_total_count: false,
                 order: crate::repository::QueryOrder::Desc,
+                omit_content: false,
             })
             .await
             .expect("desc query");
@@ -1549,6 +1556,70 @@ mod tests {
             asc[0].written_ts <= desc[0].written_ts,
             "descending order must lead with the newest entry"
         );
+    }
+
+    #[tokio::test]
+    async fn query_entries_omit_content_returns_metadata_only_pages() {
+        let service = service();
+        service
+            .write_entry(WriteEntryInput {
+                entry_type: "LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string(),
+                agent_id: "agent-omit".to_string(),
+                content: b"{\"memory\": [\"a\", \"b\"]}".to_vec(),
+                content_type: "application/json".to_string(),
+                source_id: "ARE-A-S0-003".to_string(),
+                correlation_id: None,
+                idempotency_key: Some("omit-0".to_string()),
+                input_hash: None,
+                writer_signature: None,
+                signer_key_reference: None,
+                attestation_report: None,
+            })
+            .await
+            .expect("write");
+
+        let (full, _, _) = service
+            .query_entries(QueryEntriesInput {
+                entry_type: Some("LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string()),
+                agent_id: Some("agent-omit".to_string()),
+                source_id: None,
+                correlation_id: None,
+                from_ts: None,
+                to_ts: None,
+                page_size: 10,
+                page_token: None,
+                include_total_count: false,
+                order: crate::repository::QueryOrder::Asc,
+                omit_content: false,
+            })
+            .await
+            .expect("full query");
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].content, b"{\"memory\": [\"a\", \"b\"]}".to_vec());
+
+        let (meta, _, _) = service
+            .query_entries(QueryEntriesInput {
+                entry_type: Some("LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string()),
+                agent_id: Some("agent-omit".to_string()),
+                source_id: None,
+                correlation_id: None,
+                from_ts: None,
+                to_ts: None,
+                page_size: 10,
+                page_token: None,
+                include_total_count: false,
+                order: crate::repository::QueryOrder::Asc,
+                omit_content: true,
+            })
+            .await
+            .expect("metadata query");
+        assert_eq!(meta.len(), 1);
+        assert!(
+            meta[0].content.is_empty(),
+            "omit_content must blank the content but keep the row and its hash identity"
+        );
+        assert_eq!(meta[0].entry_hash, full[0].entry_hash);
+        assert_eq!(meta[0].content_type, full[0].content_type);
     }
 
     #[tokio::test]

@@ -152,6 +152,9 @@ pub struct EntryQuery {
     /// the count is the expensive half of the query.
     pub include_total_count: bool,
     pub order: QueryOrder,
+    /// When true the page's entries carry empty content: the repository
+    /// must not fetch the TOASTed content column at all.
+    pub omit_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +368,11 @@ impl LedgerRepository for InMemoryLedgerRepository {
         values.sort_by_key(|entry| (entry.written_ts.timestamp_millis(), entry.chain_position));
         if query.order == crate::repository::QueryOrder::Desc {
             values.reverse();
+        }
+        if query.omit_content {
+            for entry in values.iter_mut() {
+                entry.content = Vec::new();
+            }
         }
         let total_count = values.len() as i64;
         let entries = values

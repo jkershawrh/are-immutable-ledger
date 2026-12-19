@@ -404,10 +404,17 @@ impl LedgerRepository for PostgresLedgerRepository {
             // milliseconds instead of scanning past the table's history.
             crate::repository::QueryOrder::Desc => "ORDER BY written_ts DESC, chain_position DESC",
         };
+        // Fixed fragment: a metadata-only page selects a blank bytea so the
+        // TOASTed content column is never fetched.
+        let content_expr = if query.omit_content {
+            "''::bytea"
+        } else {
+            "content"
+        };
         let rows = client
             .query(
                 &format!(
-                    "SELECT entry_id, entry_type, agent_id, content, content_type, source_id,
+                    "SELECT entry_id, entry_type, agent_id, {content_expr} AS content, content_type, source_id,
                         correlation_id, idempotency_key, input_hash, writer_signature, signer_key_reference, attestation_report, hash_version, entry_hash, previous_hash, chain_position, written_ts
                  FROM are_ledger.ledger_entries
                  WHERE ($1::TEXT IS NULL OR entry_type LIKE ($1::TEXT || '%'))

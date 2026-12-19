@@ -63,6 +63,14 @@ message QueryEntriesRequest {
   // finding the first 100 memory.batch entries, while the descending scan
   // found them in 17 ms.
   string order = 10;
+  // When true the page omits entry content: the repository selects a blank
+  // bytea instead of the TOASTed content column, and the response carries
+  // empty content for every entry. Default false keeps the full-content
+  // behaviour. This exists because the newest 100 memory.batch entries carry
+  // 24 MB of content: full-content pages of them are payload-bound (~8.6 s
+  // through gRPC + gateway JSON) while metadata-only pages are served
+  // straight off the written_ts index.
+  bool omit_content = 11;
 }
 
 message QueryEntriesResponse {

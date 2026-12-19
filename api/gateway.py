@@ -370,6 +370,7 @@ async def get_entries(
     include_content_raw: bool = Query(True),
     include_total_count: bool = Query(False),
     order: str = Query(""),
+    omit_content: bool = Query(False),
 ):
     c = get_client()
     kwargs = {}
@@ -386,6 +387,11 @@ async def get_entries(
     # oldest rows; "desc" starts at the newest and is served by the
     # written_ts index backward scan.
     kwargs["order"] = order.strip().lower() if order.strip().lower() == "desc" else ""
+    # Metadata-only pages: the ledger skips the TOASTed content column
+    # entirely. Large recent pages of content-heavy entry types are
+    # payload-bound otherwise (24 MB in the newest 100 memory.batch
+    # entries measured ~8.6 s end to end).
+    kwargs["omit_content"] = omit_content
     entries, next_token, total_count = await _run_sync(
         c.query_page, page_size=page_size, page_token=page_token,
         include_total_count=include_total_count, **kwargs)

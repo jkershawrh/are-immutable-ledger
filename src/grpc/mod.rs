@@ -130,6 +130,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static>
                 } else {
                     crate::repository::QueryOrder::Asc
                 },
+                omit_content: input.omit_content,
             })
             .await
             .map_err(map_err)?;
@@ -510,6 +511,7 @@ mod tests {
                 page_token: String::new(),
                 include_total_count: false,
                 order: String::new(),
+                omit_content: false,
             }),
         )
         .await
