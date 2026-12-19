@@ -397,9 +397,17 @@ impl LedgerRepository for PostgresLedgerRepository {
             None
         };
 
+        let order_clause = match query.order {
+            crate::repository::QueryOrder::Asc => "ORDER BY written_ts, chain_position",
+            // Fixed fragment: the planner pairs DESC with a backward scan of
+            // idx_ledger_written_ts, so recent-heavy entry types return in
+            // milliseconds instead of scanning past the table's history.
+            crate::repository::QueryOrder::Desc => "ORDER BY written_ts DESC, chain_position DESC",
+        };
         let rows = client
             .query(
-                "SELECT entry_id, entry_type, agent_id, content, content_type, source_id,
+                &format!(
+                    "SELECT entry_id, entry_type, agent_id, content, content_type, source_id,
                         correlation_id, idempotency_key, input_hash, writer_signature, signer_key_reference, attestation_report, hash_version, entry_hash, previous_hash, chain_position, written_ts
                  FROM are_ledger.ledger_entries
                  WHERE ($1::TEXT IS NULL OR entry_type LIKE ($1::TEXT || '%'))
@@ -408,8 +416,9 @@ impl LedgerRepository for PostgresLedgerRepository {
                    AND ($4::TEXT IS NULL OR correlation_id = $4)
                    AND ($5::DOUBLE PRECISION IS NULL OR written_ts >= to_timestamp($5::DOUBLE PRECISION))
                    AND ($6::DOUBLE PRECISION IS NULL OR written_ts <= to_timestamp($6::DOUBLE PRECISION))
-                 ORDER BY written_ts, chain_position
-                 LIMIT $7 OFFSET $8",
+                 {order_clause}
+                 LIMIT $7 OFFSET $8"
+                ),
                 &[
                     &query.entry_type_prefix,
                     &query.agent_id,

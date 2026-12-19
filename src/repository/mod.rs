@@ -123,6 +123,18 @@ pub struct EntryWriteInput {
     pub create_outbox: bool,
 }
 
+/// Sort direction for `query_entries`. The repository must translate this
+/// into a fixed SQL fragment — never interpolate a client string — so the
+/// planner can pair `Desc` with the backward scan of `idx_ledger_written_ts`
+/// (recent entries first) instead of the forward scan that walks the whole
+/// index for recent-heavy entry types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueryOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EntryQuery {
     pub entry_type_prefix: Option<String>,
@@ -139,6 +151,7 @@ pub struct EntryQuery {
     /// `QueryResult::total_count` is then `None`. Defaults to false because
     /// the count is the expensive half of the query.
     pub include_total_count: bool,
+    pub order: QueryOrder,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +347,9 @@ impl LedgerRepository for InMemoryLedgerRepository {
         let mut values: Vec<LedgerEntryRecord> = guard.entries.values().cloned().collect();
         apply_query_filters(&mut values, &query);
         values.sort_by_key(|entry| (entry.written_ts.timestamp_millis(), entry.chain_position));
+        if query.order == crate::repository::QueryOrder::Desc {
+            values.reverse();
+        }
         let total_count = values.len() as i64;
         let entries = values
             .into_iter()

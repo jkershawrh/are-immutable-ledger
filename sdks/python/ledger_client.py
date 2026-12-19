@@ -51,7 +51,9 @@ class LedgerClient:
         return self._call(self.stub.GetEntry, pb.GetEntryRequest(entry_id=entry_id)).entry
 
     def query(self, *, agent_id="", entry_type="", source_id="",
-              correlation_id="", from_ts=0, to_ts=0, page_size=100):
+              correlation_id="", from_ts=0, to_ts=0, page_size=100, order=""):
+        # order: "" or "asc" = oldest first (default); "desc" = recent first.
+        # The server whitelists the value; anything but "desc" means ascending.
         req = pb.QueryEntriesRequest(
             agent_id=agent_id,
             entry_type=entry_type,
@@ -60,6 +62,7 @@ class LedgerClient:
             from_ts=from_ts,
             to_ts=to_ts,
             page_size=page_size,
+            order=order,
         )
         resp = self._call(self.stub.QueryEntries, req)
         entries = list(resp.entries)
@@ -71,11 +74,14 @@ class LedgerClient:
 
     def query_page(self, *, agent_id="", entry_type="", source_id="",
                    correlation_id="", from_ts=0, to_ts=0,
-                   page_size=100, page_token="", include_total_count=False):
+                   page_size=100, page_token="", include_total_count=False,
+                   order=""):
         """Single-page query — returns (entries, next_page_token, total_count).
 
         `total_count` is None unless `include_total_count=True`, because
         counting the matched range costs a scan the page does not need.
+        `order` is "" or "asc" for oldest-first (default) and "desc" for
+        recent-first; the server whitelists the value.
         """
         req = pb.QueryEntriesRequest(
             agent_id=agent_id,
@@ -87,6 +93,7 @@ class LedgerClient:
             page_size=page_size,
             page_token=page_token,
             include_total_count=include_total_count,
+            order=order,
         )
         resp = self._call(self.stub.QueryEntries, req)
         total_count = resp.total_count if resp.HasField("total_count") else None

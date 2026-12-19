@@ -54,6 +54,15 @@ message QueryEntriesRequest {
   // 10 s statement_timeout and every paged read came back UNAVAILABLE.
   // Callers that walk pages should leave this false and use next_page_token.
   bool include_total_count = 9;
+  // Sort direction by (written_ts, chain_position). Empty or "asc" is the
+  // backward-compatible default (oldest first); "desc" returns recent entries
+  // first. The server whitelists the value and never interpolates it into
+  // SQL: anything other than "desc" (case-insensitive) means ascending.
+  // Descending matters for type-filtered reads on recent-heavy entry types:
+  // an ascending scan measured 8.6 s over 3.5M non-matching index rows before
+  // finding the first 100 memory.batch entries, while the descending scan
+  // found them in 17 ms.
+  string order = 10;
 }
 
 message QueryEntriesResponse {

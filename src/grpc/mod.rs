@@ -121,6 +121,15 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static>
                 page_size: input.page_size,
                 page_token: empty_to_none(input.page_token),
                 include_total_count: input.include_total_count,
+                // Whitelist: only the literal "desc" (case-insensitive) selects
+                // descending order; everything else keeps the backward-
+                // compatible ascending default. The repository never
+                // interpolates the raw string into SQL.
+                order: if input.order.trim().eq_ignore_ascii_case("desc") {
+                    crate::repository::QueryOrder::Desc
+                } else {
+                    crate::repository::QueryOrder::Asc
+                },
             })
             .await
             .map_err(map_err)?;
@@ -496,6 +505,7 @@ mod tests {
                 page_size: 10,
                 page_token: String::new(),
                 include_total_count: false,
+                order: String::new(),
             }),
         )
         .await

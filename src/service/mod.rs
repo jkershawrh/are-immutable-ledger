@@ -99,6 +99,9 @@ pub struct QueryEntriesInput {
     /// Opt in to the filtered COUNT. Off by default: it is the expensive half
     /// of the query and no current consumer reads it.
     pub include_total_count: bool,
+    /// Sort direction: `Asc` (default) keeps the backward-compatible
+    /// oldest-first order; `Desc` returns recent entries first.
+    pub order: crate::repository::QueryOrder,
 }
 
 #[derive(Debug, Error)]
@@ -475,6 +478,7 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 limit: size + 1,
                 offset,
                 include_total_count: query.include_total_count,
+                order: query.order,
             })
             .await
             .map_err(map_repo)?;
@@ -1431,6 +1435,7 @@ mod tests {
                 page_size: 2,
                 page_token: None,
                 include_total_count: false,
+                order: crate::repository::QueryOrder::Asc,
             })
             .await
             .expect("query");
@@ -1450,6 +1455,7 @@ mod tests {
                 page_size: 2,
                 page_token: next,
                 include_total_count: false,
+                order: crate::repository::QueryOrder::Asc,
             })
             .await
             .expect("query");
@@ -1470,6 +1476,75 @@ mod tests {
             .await
             .expect("query");
         assert_eq!(counted, Some(3));
+    }
+
+    #[tokio::test]
+    async fn query_entries_desc_returns_recent_first() {
+        let service = service();
+        for i in 0..3 {
+            service
+                .write_entry(WriteEntryInput {
+                    entry_type: "LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string(),
+                    agent_id: "agent-desc".to_string(),
+                    content: format!("{{\"seq\": {i}}}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "ARE-A-S0-003".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("desc-{i}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+        }
+
+        let (asc, _, _) = service
+            .query_entries(QueryEntriesInput {
+                entry_type: Some("LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string()),
+                agent_id: Some("agent-desc".to_string()),
+                source_id: None,
+                correlation_id: None,
+                from_ts: None,
+                to_ts: None,
+                page_size: 2,
+                page_token: None,
+                include_total_count: false,
+                order: crate::repository::QueryOrder::Asc,
+            })
+            .await
+            .expect("asc query");
+
+        let (desc, _, _) = service
+            .query_entries(QueryEntriesInput {
+                entry_type: Some("LEDGER_ENTRY_TYPE_ACTION_RECEIPT".to_string()),
+                agent_id: Some("agent-desc".to_string()),
+                source_id: None,
+                correlation_id: None,
+                from_ts: None,
+                to_ts: None,
+                page_size: 2,
+                page_token: None,
+                include_total_count: false,
+                order: crate::repository::QueryOrder::Desc,
+            })
+            .await
+            .expect("desc query");
+
+        assert_eq!(asc.len(), 2);
+        assert_eq!(desc.len(), 2);
+        // Ascending starts at the oldest write, descending at the newest;
+        // chain_position strictly increases per write, so both are stable
+        // even when timestamps tie within the test's write burst.
+        assert_eq!(asc[0].idempotency_key, Some("desc-0".to_string()));
+        assert_eq!(asc[1].idempotency_key, Some("desc-1".to_string()));
+        assert_eq!(desc[0].idempotency_key, Some("desc-2".to_string()));
+        assert_eq!(desc[1].idempotency_key, Some("desc-1".to_string()));
+        assert!(
+            asc[0].written_ts <= desc[0].written_ts,
+            "descending order must lead with the newest entry"
+        );
     }
 
     #[tokio::test]

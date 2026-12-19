@@ -5,7 +5,7 @@ import warnings
 
 import immutable_ledger_pb2 as immutable__ledger__pb2
 
-GRPC_GENERATED_VERSION = '1.80.0'
+GRPC_GENERATED_VERSION = '1.80.1'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 

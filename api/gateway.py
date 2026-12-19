@@ -369,6 +369,7 @@ async def get_entries(
     page_token: str = Query(""),
     include_content_raw: bool = Query(True),
     include_total_count: bool = Query(False),
+    order: str = Query(""),
 ):
     c = get_client()
     kwargs = {}
@@ -378,6 +379,13 @@ async def get_entries(
     if correlation_id: kwargs["correlation_id"] = correlation_id
     if from_ts is not None: kwargs["from_ts"] = from_ts
     if to_ts is not None: kwargs["to_ts"] = to_ts
+    # Whitelist: only the literal "desc" requests recent-first ordering;
+    # every other value keeps the backward-compatible ascending default.
+    # Ascending type-filtered reads on recent-heavy entry types can hit the
+    # database's statement_timeout because the scan starts at the table's
+    # oldest rows; "desc" starts at the newest and is served by the
+    # written_ts index backward scan.
+    kwargs["order"] = order.strip().lower() if order.strip().lower() == "desc" else ""
     entries, next_token, total_count = await _run_sync(
         c.query_page, page_size=page_size, page_token=page_token,
         include_total_count=include_total_count, **kwargs)
