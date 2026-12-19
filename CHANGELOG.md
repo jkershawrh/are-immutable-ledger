@@ -4,7 +4,55 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- **`order=desc` returns recent entries first without the full-index scan.**
+  `query_entries` hardcoded `ORDER BY written_ts, chain_position` ASC. For an
+  entry type whose rows are all recent (`memory.batch`), the ascending scan
+  started at the table's oldest row and walked the `written_ts` index until it
+  found `page_size` matches: measured **8,637 ms and 3,518,428 rows removed by
+  filter** on the infra01 ledger (75.8M rows / 178 GB), colliding with the
+  role's 10 s `statement_timeout`. The identical query descending measured
+  **17 ms**, because the backward scan meets recent rows first. `order` is
+  now an optional, whitelisted parameter end to end (proto field 10, gRPC
+  mapping, gateway `/api/entries`, Python SDK `query`/`query_page`): only the
+  literal `desc` (case-insensitive) selects descending order, every other
+  value keeps the backward-compatible ascending default, and the repository
+  builds the ORDER BY from a fixed fragment matched on an enum — client
+  strings are never interpolated into SQL. Measured on-cluster after rollout:
+  `memory.batch&page_size=10&order=desc` **9.18 s → 0.91 s**; unrecognized
+  `order` values fall back to ascending. The ascending default for
+  recent-heavy types remains scan-bound by design; consumers that want
+  recent entries must ask.
+- **`omit_content` serves metadata-only pages.** Full-content pages of recent
+  `memory.batch` entries are payload-bound: the newest 100 entries carry
+  **24 MB** of content and measured ~8.6 s end to end through gRPC and
+  gateway JSON even after the scan fix. `QueryEntriesRequest.omit_content`
+  (proto field 11, default false) makes the repository select a blank bytea in
+  place of the TOASTed content column — a fixed SQL fragment — so the content
+  is never fetched. Entry hashes, identity and `content_type` are preserved;
+  consumers that need a payload re-fetch it by `entry_id` or hash. Measured
+  on-cluster: `memory.batch&page_size=100&order=desc&omit_content=true`
+  **0.02 s** steady-state.
+- **A bounded outbox retention sweep** so a dead queue cannot fossilize. The
+  infra01 `ledger_write_outbox` held **5,966,669 PENDING rows (3.5 GB)** from
+  2026-08-07 to 2026-09-08 with `attempt_count = 0`: the running core had no
+  outbox HTTP publisher, and the app role held only INSERT/SELECT on the
+  table, so neither a consumer nor the status machinery could ever run. The
+  outbox is a transport queue, not evidence — 1,000 of 1,000 sampled rows
+  were verified present in `ledger_entries` — and the backlog was deleted
+  (0 rows / 24 kB final). The new sweep marks PENDING rows older than
+  `ARE_LEDGER_OUTBOX_PENDING_TTL_SECONDS` (default 14 d) FAILED and deletes
+  FAILED rows older than `ARE_LEDGER_OUTBOX_FAILED_TTL_SECONDS` (default
+  30 d), one bounded pass per `ARE_LEDGER_OUTBOX_SWEEP_INTERVAL_SECONDS`
+  (default 3600) with at most `ARE_LEDGER_OUTBOX_SWEEP_BATCH_LIMIT` (default
+  10,000) rows per statement, each phase independently disabled at 0.
+  **Deployment note:** the app role needs UPDATE and DELETE on
+  `are_ledger.ledger_write_outbox`; the infra01 `ledger_app` role held only
+  INSERT and SELECT, which is also why the pre-existing consume machinery
+  could never make progress.
 
 ### Fixed
 
