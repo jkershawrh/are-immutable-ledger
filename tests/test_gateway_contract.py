@@ -100,6 +100,10 @@ def test_entries_query_forwards_unix_millisecond_window_and_input_hash(monkeypat
         "from_ts": 100,
         "to_ts": 200,
         "include_total_count": False,
+        # The gateway whitelists order: anything but "desc" forwards as the
+        # empty (ascending-default) string.
+        "order": "",
+        "omit_content": False,
     }
     assert ledger.closed is False  # singleton client is reused, not closed per-request
     body = response.json()
