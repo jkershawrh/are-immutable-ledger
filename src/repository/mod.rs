@@ -194,6 +194,22 @@ pub trait LedgerRepository: Send + Sync {
     async fn mark_outbox_delivered(&self, outbox_id: Uuid) -> Result<(), RepositoryError>;
     async fn increment_outbox_attempt(&self, outbox_id: Uuid) -> Result<(), RepositoryError>;
     async fn mark_outbox_failed(&self, outbox_id: Uuid) -> Result<(), RepositoryError>;
+    /// Mark PENDING outbox rows created before `created_before_seconds`
+    /// (unix epoch seconds) as FAILED, at most `limit` rows. Returns the
+    /// number of rows expired. The outbox is a transport queue, not
+    /// evidence; the immutable `ledger_entries` chain holds the record.
+    async fn expire_stale_pending_outbox(
+        &self,
+        created_before_seconds: f64,
+        limit: i64,
+    ) -> Result<u64, RepositoryError>;
+    /// Delete FAILED outbox rows created before `created_before_seconds`,
+    /// at most `limit` rows. Returns the number of rows purged.
+    async fn purge_failed_outbox(
+        &self,
+        created_before_seconds: f64,
+        limit: i64,
+    ) -> Result<u64, RepositoryError>;
     async fn get_distinct_entry_types(&self) -> Result<Vec<String>, RepositoryError>;
 }
 
@@ -474,6 +490,48 @@ impl LedgerRepository for InMemoryLedgerRepository {
         Ok(())
     }
 
+    async fn expire_stale_pending_outbox(
+        &self,
+        _created_before_seconds: f64,
+        limit: i64,
+    ) -> Result<u64, RepositoryError> {
+        // The in-memory store does not track created_ts; the sweep contract
+        // under test is the status transition and the row bound, so the
+        // timestamp filter is honoured by the postgres implementation only.
+        let mut guard = self.inner.write().await;
+        let mut expired: u64 = 0;
+        for record in guard.outbox.values_mut() {
+            if expired >= limit as u64 {
+                break;
+            }
+            if record.status == OutboxStatus::Pending {
+                record.status = OutboxStatus::Failed;
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+
+    async fn purge_failed_outbox(
+        &self,
+        _created_before_seconds: f64,
+        limit: i64,
+    ) -> Result<u64, RepositoryError> {
+        let mut guard = self.inner.write().await;
+        let failed: Vec<Uuid> = guard
+            .outbox
+            .iter()
+            .filter(|(_, record)| record.status == OutboxStatus::Failed)
+            .take(limit as usize)
+            .map(|(id, _)| *id)
+            .collect();
+        let purged = failed.len() as u64;
+        for id in failed {
+            guard.outbox.remove(&id);
+        }
+        Ok(purged)
+    }
+
     async fn get_distinct_entry_types(&self) -> Result<Vec<String>, RepositoryError> {
         let guard = self.inner.read().await;
         // Include chains that only exist as persisted tip anchors: a chain
@@ -663,6 +721,96 @@ mod tests {
             .expect("mark delivered");
         let pending_after = repo.pending_outbox().await.expect("outbox");
         assert!(pending_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outbox_sweep_expires_pending_then_purges_failed() {
+        let repo = InMemoryLedgerRepository::default();
+        let mut previous_hash = "genesis".to_string();
+        for i in 0..5 {
+            let result = repo
+                .write_entry_with_outbox(EntryWriteInput {
+                    entry_type: "TYPE".to_string(),
+                    agent_id: "agent".to_string(),
+                    content: format!("{{\"seq\": {i}}}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "source".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("sweep-{i}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                    previous_hash: previous_hash.clone(),
+                    written_ts: Utc::now(),
+                    create_outbox: true,
+                })
+                .await
+                .expect("write");
+            previous_hash = result.entry.entry_hash.clone();
+        }
+        assert_eq!(repo.pending_outbox().await.expect("pending").len(), 5);
+
+        // The in-memory store ignores the timestamp; the postgres
+        // implementation honours it. The contract under test is the status
+        // transition and the row bound.
+        let expired = repo
+            .expire_stale_pending_outbox(0.0, 3)
+            .await
+            .expect("expire");
+        assert_eq!(expired, 3, "the batch limit bounds one pass");
+        assert_eq!(repo.pending_outbox().await.expect("pending").len(), 2);
+
+        let expired_rest = repo
+            .expire_stale_pending_outbox(0.0, 3)
+            .await
+            .expect("expire");
+        assert_eq!(expired_rest, 2);
+
+        let purged = repo.purge_failed_outbox(0.0, 10).await.expect("purge");
+        assert_eq!(purged, 5, "all FAILED rows are purgeable");
+        assert_eq!(repo.pending_outbox().await.expect("pending").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_once_respects_disabled_ttls() {
+        let repo = InMemoryLedgerRepository::default();
+        repo.write_entry_with_outbox(EntryWriteInput {
+            entry_type: "TYPE".to_string(),
+            agent_id: "agent".to_string(),
+            content: b"payload".to_vec(),
+            content_type: "application/json".to_string(),
+            source_id: "source".to_string(),
+            correlation_id: None,
+            idempotency_key: Some("sweep-disabled".to_string()),
+            input_hash: None,
+            writer_signature: None,
+            signer_key_reference: None,
+            attestation_report: None,
+            previous_hash: "genesis".to_string(),
+            written_ts: Utc::now(),
+            create_outbox: true,
+        })
+        .await
+        .expect("write");
+
+        // TTL 0 disables the phase: nothing expires, nothing purges.
+        let (expired, purged) = crate::outbox_sweep::sweep_once(&repo, 0, 0, 10)
+            .await
+            .expect("sweep");
+        assert_eq!(expired, 0);
+        assert_eq!(purged, 0);
+        assert_eq!(repo.pending_outbox().await.expect("pending").len(), 1);
+
+        // With TTLs enabled the single pass expires the stale row and then
+        // purges it: expiry runs before purge within the same pass, and a
+        // row that already failed its TTL is also past the purge horizon.
+        let (expired, purged) = crate::outbox_sweep::sweep_once(&repo, 1, 1, 10)
+            .await
+            .expect("sweep");
+        assert_eq!(expired, 1);
+        assert_eq!(purged, 1);
+        assert_eq!(repo.pending_outbox().await.expect("pending").len(), 0);
     }
 
     #[tokio::test]

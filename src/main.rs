@@ -21,6 +21,7 @@ use are_immutable_ledger::db_permissions::verify_ledger_entries_immutable;
 use are_immutable_ledger::grpc::pb::immutable_ledger_service_server::ImmutableLedgerServiceServer;
 use are_immutable_ledger::grpc::ImmutableLedgerGrpc;
 use are_immutable_ledger::metrics;
+use are_immutable_ledger::outbox_sweep;
 use are_immutable_ledger::repository::PostgresLedgerRepository;
 use are_immutable_ledger::service::{HttpEventPublisher, ImmutableLedgerService};
 use are_immutable_ledger::verifier::{self, SharedVerificationStatus};
@@ -65,7 +66,11 @@ async fn main() -> anyhow::Result<()> {
         outbox_http_enabled = config.outbox_http_endpoint.is_some(),
         "configured outbox publisher"
     );
-    let service = Arc::new(ImmutableLedgerService::new(repo, publisher, config.clone()));
+    let service = Arc::new(ImmutableLedgerService::new(
+        repo.clone(),
+        publisher,
+        config.clone(),
+    ));
 
     let verification_status: SharedVerificationStatus = Arc::new(tokio::sync::RwLock::new(None));
 
@@ -80,6 +85,22 @@ async fn main() -> anyhow::Result<()> {
             interval_seconds = config.verify_interval_seconds,
             max_entries_per_chain = config.verify_max_entries_per_chain,
             "background chain verifier started"
+        );
+    }
+
+    if let Some(_sweep_handle) = outbox_sweep::spawn_outbox_sweeper(
+        Arc::clone(&repo),
+        config.outbox_pending_ttl_seconds,
+        config.outbox_failed_ttl_seconds,
+        config.outbox_sweep_interval_seconds,
+        config.outbox_sweep_batch_limit,
+    ) {
+        info!(
+            interval_seconds = config.outbox_sweep_interval_seconds,
+            pending_ttl_seconds = config.outbox_pending_ttl_seconds,
+            failed_ttl_seconds = config.outbox_failed_ttl_seconds,
+            batch_limit = config.outbox_sweep_batch_limit,
+            "outbox retention sweeper started"
         );
     }
 

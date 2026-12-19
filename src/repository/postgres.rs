@@ -646,6 +646,73 @@ impl LedgerRepository for PostgresLedgerRepository {
         Ok(())
     }
 
+    async fn expire_stale_pending_outbox(
+        &self,
+        created_before_seconds: f64,
+        limit: i64,
+    ) -> Result<u64, RepositoryError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        // Served by the partial index (status, created_ts) WHERE PENDING;
+        // bounded by `limit` so the statement stays well inside the
+        // statement_timeout even against a fossilized backlog.
+        let n = client
+            .execute(
+                "WITH stale AS (
+                     SELECT outbox_id
+                     FROM are_ledger.ledger_write_outbox
+                     WHERE status = 'PENDING'
+                       AND created_ts < to_timestamp($1::DOUBLE PRECISION)
+                     LIMIT $2
+                 )
+                 UPDATE are_ledger.ledger_write_outbox o
+                 SET status = 'FAILED',
+                     last_attempt_ts = NOW()
+                 FROM stale
+                 WHERE o.outbox_id = stale.outbox_id
+                   AND o.status = 'PENDING'",
+                &[&created_before_seconds, &limit],
+            )
+            .await
+            .map_err(map_db_err)?;
+        Ok(n as u64)
+    }
+
+    async fn purge_failed_outbox(
+        &self,
+        created_before_seconds: f64,
+        limit: i64,
+    ) -> Result<u64, RepositoryError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        // The sweep purges FAILED rows on a regular cadence, so this scan
+        // runs over a table the sweep keeps small; the bound also keeps the
+        // statement inside the statement_timeout.
+        let n = client
+            .execute(
+                "WITH stale AS (
+                     SELECT outbox_id
+                     FROM are_ledger.ledger_write_outbox
+                     WHERE status = 'FAILED'
+                       AND created_ts < to_timestamp($1::DOUBLE PRECISION)
+                     LIMIT $2
+                 )
+                 DELETE FROM are_ledger.ledger_write_outbox o
+                 USING stale
+                 WHERE o.outbox_id = stale.outbox_id",
+                &[&created_before_seconds, &limit],
+            )
+            .await
+            .map_err(map_db_err)?;
+        Ok(n as u64)
+    }
+
     async fn get_distinct_entry_types(&self) -> Result<Vec<String>, RepositoryError> {
         let client = self
             .pool

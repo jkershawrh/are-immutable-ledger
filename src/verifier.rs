@@ -203,6 +203,20 @@ mod tests {
         async fn mark_outbox_failed(&self, _outbox_id: Uuid) -> Result<(), RepositoryError> {
             Err(RepositoryError::Unavailable)
         }
+        async fn expire_stale_pending_outbox(
+            &self,
+            _created_before_seconds: f64,
+            _limit: i64,
+        ) -> Result<u64, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
+        async fn purge_failed_outbox(
+            &self,
+            _created_before_seconds: f64,
+            _limit: i64,
+        ) -> Result<u64, RepositoryError> {
+            Err(RepositoryError::Unavailable)
+        }
         async fn get_distinct_entry_types(&self) -> Result<Vec<String>, RepositoryError> {
             Err(RepositoryError::Unavailable)
         }
@@ -223,6 +237,10 @@ mod tests {
             chain_max_retries: 10,
             chain_halt_recovery_seconds: 60,
             outbox_max_retries: 10,
+            outbox_pending_ttl_seconds: 1_209_600,
+            outbox_failed_ttl_seconds: 2_592_000,
+            outbox_sweep_interval_seconds: 3_600,
+            outbox_sweep_batch_limit: 10_000,
             verify_interval_seconds: 0,
             verify_max_entries_per_chain: 10_000,
             api_token: None,

@@ -17,6 +17,19 @@ pub struct AppConfig {
     pub chain_max_retries: u32,
     pub chain_halt_recovery_seconds: u64,
     pub outbox_max_retries: u32,
+    /// PENDING outbox rows older than this many seconds are marked FAILED by
+    /// the background sweep. 0 disables expiry. The outbox is a transport
+    /// queue, not evidence: the immutable `ledger_entries` chain holds the
+    /// record, so an undeliverable queue row must not fossilize.
+    pub outbox_pending_ttl_seconds: u64,
+    /// FAILED outbox rows older than this many seconds are deleted by the
+    /// sweep. 0 disables the purge.
+    pub outbox_failed_ttl_seconds: u64,
+    /// Seconds between sweep passes. 0 disables the sweeper entirely.
+    pub outbox_sweep_interval_seconds: u64,
+    /// Maximum rows one sweep pass may expire or purge. Bounded so each
+    /// statement stays well inside the database statement_timeout.
+    pub outbox_sweep_batch_limit: usize,
     pub verify_interval_seconds: u64,
     pub verify_max_entries_per_chain: i64,
     pub api_token: Option<String>,
@@ -54,6 +67,19 @@ impl AppConfig {
                 60,
             )?,
             outbox_max_retries: parse_usize("ARE_LEDGER_OUTBOX_MAX_RETRIES", 10)? as u32,
+            outbox_pending_ttl_seconds: parse_nonneg_u64(
+                "ARE_LEDGER_OUTBOX_PENDING_TTL_SECONDS",
+                1_209_600,
+            )?,
+            outbox_failed_ttl_seconds: parse_nonneg_u64(
+                "ARE_LEDGER_OUTBOX_FAILED_TTL_SECONDS",
+                2_592_000,
+            )?,
+            outbox_sweep_interval_seconds: parse_nonneg_u64(
+                "ARE_LEDGER_OUTBOX_SWEEP_INTERVAL_SECONDS",
+                3_600,
+            )?,
+            outbox_sweep_batch_limit: parse_usize("ARE_LEDGER_OUTBOX_SWEEP_BATCH_LIMIT", 10_000)?,
             verify_interval_seconds: match env::var("ARE_LEDGER_VERIFY_INTERVAL_SECONDS") {
                 Ok(raw) => raw.parse::<u64>().map_err(|_| {
                     ConfigError::InvalidInteger("ARE_LEDGER_VERIFY_INTERVAL_SECONDS".to_string())
@@ -76,6 +102,16 @@ fn required(name: &str) -> Result<String, ConfigError> {
 
 fn optional(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+/// Like `parse_nonzero_u64` but 0 is accepted and means "disabled".
+fn parse_nonneg_u64(name: &str, default: u64) -> Result<u64, ConfigError> {
+    match env::var(name) {
+        Ok(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| ConfigError::InvalidInteger(name.to_string())),
+        Err(_) => Ok(default),
+    }
 }
 
 fn parse_u16(name: &str, default: u16) -> Result<u16, ConfigError> {
@@ -144,6 +180,10 @@ mod tests {
             "ARE_LEDGER_OUTBOX_HTTP_TIMEOUT_SECONDS",
             "ARE_LEDGER_GENESIS_HASH_INPUT",
             "ARE_LEDGER_OUTBOX_MAX_RETRIES",
+            "ARE_LEDGER_OUTBOX_PENDING_TTL_SECONDS",
+            "ARE_LEDGER_OUTBOX_FAILED_TTL_SECONDS",
+            "ARE_LEDGER_OUTBOX_SWEEP_INTERVAL_SECONDS",
+            "ARE_LEDGER_OUTBOX_SWEEP_BATCH_LIMIT",
             "ARE_LEDGER_VERIFY_INTERVAL_SECONDS",
             "ARE_LEDGER_VERIFY_MAX_ENTRIES_PER_CHAIN",
             "ARE_LEDGER_API_TOKEN",
@@ -168,6 +208,26 @@ mod tests {
         assert_eq!(cfg.outbox_http_timeout_seconds, 10);
         assert_eq!(cfg.verify_max_entries_per_chain, 10_000);
         assert!(cfg.outbox_http_endpoint.is_none());
+        // Outbox retention defaults: 14-day pending TTL, 30-day failed TTL,
+        // hourly sweep, 10k-row batches.
+        assert_eq!(cfg.outbox_pending_ttl_seconds, 1_209_600);
+        assert_eq!(cfg.outbox_failed_ttl_seconds, 2_592_000);
+        assert_eq!(cfg.outbox_sweep_interval_seconds, 3_600);
+        assert_eq!(cfg.outbox_sweep_batch_limit, 10_000);
+    }
+
+    #[test]
+    fn outbox_retention_zero_disables() {
+        let _guard = env_lock();
+        clear();
+        std::env::set_var("ARE_LEDGER_DB_CONNECTION_STRING", "postgres://db");
+        std::env::set_var("ARE_LEDGER_OUTBOX_PENDING_TTL_SECONDS", "0");
+        std::env::set_var("ARE_LEDGER_OUTBOX_FAILED_TTL_SECONDS", "0");
+        std::env::set_var("ARE_LEDGER_OUTBOX_SWEEP_INTERVAL_SECONDS", "0");
+        let cfg = AppConfig::from_env().expect("config");
+        assert_eq!(cfg.outbox_pending_ttl_seconds, 0);
+        assert_eq!(cfg.outbox_failed_ttl_seconds, 0);
+        assert_eq!(cfg.outbox_sweep_interval_seconds, 0);
     }
 
     #[test]
