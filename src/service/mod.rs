@@ -829,6 +829,64 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
         self.repo.get_distinct_entry_types().await.map_err(map_repo)
     }
 
+    /// O(1) per-chain tip verification for the startup pass.
+    ///
+    /// Verifies only the anchored tip entry: the anchor must still name the
+    /// chain's last entry, that entry's hash must still recompute, and its
+    /// previous-hash linkage must still hold. Unlike
+    /// [`Self::verify_recent_chain`] there is **no full-audit fallback**:
+    /// a chain without a persisted anchor reports
+    /// `no_tip_anchor` and is left to the background verifier's full pass,
+    /// because a startup check must stay bounded even against a legacy
+    /// chain that predates anchor persistence.
+    pub async fn verify_chain_tip(
+        &self,
+        entry_type: &str,
+    ) -> Result<VerifyChainOutput, ServiceError> {
+        let anchor = match self.repo.get_chain_tip_anchor(entry_type).await {
+            Ok(anchor) => anchor,
+            Err(error) => return Err(map_repo(error)),
+        };
+        let Some(anchor) = anchor else {
+            return Ok(VerifyChainOutput {
+                chain_valid: false,
+                entries_checked: 0,
+                first_invalid_entry_id: None,
+                failure_reason: "no_tip_anchor".to_string(),
+            });
+        };
+        match self.repo.get_entry(anchor.entry_id).await {
+            Ok(entry) => {
+                if entry.entry_type != entry_type
+                    || entry.chain_position != anchor.position
+                    || entry.entry_hash != anchor.hash
+                {
+                    crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                    return Ok(VerifyChainOutput {
+                        chain_valid: false,
+                        entries_checked: 0,
+                        first_invalid_entry_id: Some(entry.entry_id),
+                        failure_reason: "tip_anchor_mismatch".to_string(),
+                    });
+                }
+            }
+            Err(RepositoryError::NotFound) => {
+                crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
+                return Ok(VerifyChainOutput {
+                    chain_valid: false,
+                    entries_checked: 0,
+                    first_invalid_entry_id: None,
+                    failure_reason: "tip_entry_missing".to_string(),
+                });
+            }
+            Err(error) => return Err(map_repo(error)),
+        }
+        // Exactly the tip entry: hash recomputation and previous-hash
+        // linkage for one row.
+        self.verify_chain(entry_type, Some(anchor.entry_id), Some(anchor.entry_id))
+            .await
+    }
+
     pub async fn get_chain_tip(
         &self,
         entry_type: &str,
@@ -1705,6 +1763,95 @@ mod tests {
             .await
             .expect_err("expected not found");
         assert!(matches!(err, ServiceError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn verify_chain_tip_passes_on_intact_chain() {
+        let repo = Arc::new(InMemoryLedgerRepository::default());
+        let service =
+            ImmutableLedgerService::new(Arc::clone(&repo), Arc::new(NoopEventPublisher), config());
+        for index in 0..3 {
+            service
+                .write_entry(WriteEntryInput {
+                    entry_type: "tip.intact".to_string(),
+                    agent_id: "agent-1".to_string(),
+                    content: format!("payload-{index}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "test".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("tip-intact-{index}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+        }
+
+        let output = service
+            .verify_chain_tip("tip.intact")
+            .await
+            .expect("verify tip");
+        assert!(output.chain_valid);
+        assert_eq!(
+            output.entries_checked, 1,
+            "the tip check is bounded to one entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_chain_tip_reports_missing_anchor_without_full_walk() {
+        let service = service();
+        // A type that was never written has no anchor: the tip check must
+        // report that bounded fact instead of falling back to a full walk
+        // of whatever exists (there is nothing to walk here, but the
+        // contract is that the startup pass never leaves O(1) territory).
+        let output = service
+            .verify_chain_tip("never.written")
+            .await
+            .expect("verify tip");
+        assert!(!output.chain_valid);
+        assert_eq!(output.failure_reason, "no_tip_anchor");
+        assert_eq!(output.entries_checked, 0);
+    }
+
+    #[tokio::test]
+    async fn verify_chain_tip_detects_corrupted_tip_hash() {
+        let repo = Arc::new(InMemoryLedgerRepository::default());
+        let service =
+            ImmutableLedgerService::new(Arc::clone(&repo), Arc::new(NoopEventPublisher), config());
+        let mut tip_entry_id = None;
+        for index in 0..3 {
+            let result = service
+                .write_entry(WriteEntryInput {
+                    entry_type: "tip.corrupt".to_string(),
+                    agent_id: "agent-1".to_string(),
+                    content: format!("payload-{index}").into_bytes(),
+                    content_type: "application/json".to_string(),
+                    source_id: "test".to_string(),
+                    correlation_id: None,
+                    idempotency_key: Some(format!("tip-corrupt-{index}")),
+                    input_hash: None,
+                    writer_signature: None,
+                    signer_key_reference: None,
+                    attestation_report: None,
+                })
+                .await
+                .expect("write");
+            tip_entry_id = Some(result.entry_id);
+        }
+        assert!(
+            repo.test_corrupt_entry_hash(tip_entry_id.expect("tip written"))
+                .await
+        );
+
+        let output = service
+            .verify_chain_tip("tip.corrupt")
+            .await
+            .expect("verify tip");
+        assert!(!output.chain_valid);
+        assert_eq!(output.failure_reason, "tip_anchor_mismatch");
     }
 
     #[tokio::test]

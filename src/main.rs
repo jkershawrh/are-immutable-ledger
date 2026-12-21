@@ -154,6 +154,17 @@ async fn main() -> anyhow::Result<()> {
             get(move || {
                 let pool = pool_for_ready.clone();
                 let status = status_for_ready.clone();
+                // Fail closed while no verification has completed: an
+                // unverified ledger must never report ready. The tips pass
+                // publishes a status within milliseconds of startup, so in
+                // practice this is only visible when enumeration itself
+                // fails — exactly the case that must not read as healthy.
+                // ARE_LEDGER_READYZ_PENDING_OK=true restores the historical
+                // fail-open behaviour for environments that cannot tolerate
+                // a pending window.
+                let pending_ok = std::env::var("ARE_LEDGER_READYZ_PENDING_OK")
+                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
                 async move {
                     if pool.get().await.is_err() {
                         return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
@@ -162,6 +173,8 @@ async fn main() -> anyhow::Result<()> {
                         if !v.all_valid {
                             return (StatusCode::SERVICE_UNAVAILABLE, "chain verification failed");
                         }
+                    } else if !pending_ok {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "verification pending");
                     }
                     (StatusCode::OK, "ready")
                 }

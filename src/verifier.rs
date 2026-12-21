@@ -16,6 +16,13 @@ pub struct VerificationStatus {
     pub last_run: DateTime<Utc>,
     pub duration_ms: u64,
     pub chain_results: Vec<ChainResult>,
+    /// Which verification produced this status: `"tips"` is the bounded
+    /// startup pass that checks each chain's anchored tip entry only;
+    /// `"recent"` is the periodic full pass over the recent window. A
+    /// tips-scoped status is a preliminary signal published within
+    /// milliseconds of startup so readiness has *some* verified basis;
+    /// the recent-scoped pass replaces it on its own cadence.
+    pub scope: &'static str,
     /// Set when the verifier could not do its job at all (for example, the
     /// chain enumeration query failed). `all_valid` is false in that case:
     /// an unverified ledger must never report a green checkmark.
@@ -43,6 +50,25 @@ pub fn spawn_background_verifier<R, P>(
     P: EventPublisher + 'static,
 {
     tokio::spawn(async move {
+        // Bounded startup pass first: one anchored-tip check per chain,
+        // milliseconds, so readiness never green-lights an entirely
+        // unverified ledger. A chain without a persisted anchor reports
+        // invalid here and is resolved by the full pass below.
+        let start = std::time::Instant::now();
+        let (chain_results, error) = run_tips_verification(&service).await;
+        publish_verification(
+            &status,
+            VerificationStatus {
+                all_valid: error.is_none() && chain_results.iter().all(|r| r.valid),
+                chains_checked: chain_results.len(),
+                last_run: Utc::now(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                chain_results,
+                scope: "tips",
+                error,
+            },
+        )
+        .await;
         loop {
             let start = std::time::Instant::now();
             let (chain_results, error) = run_verification(&service, max_entries_per_chain).await;
@@ -55,37 +81,68 @@ pub fn spawn_background_verifier<R, P>(
                 last_run: Utc::now(),
                 duration_ms: start.elapsed().as_millis() as u64,
                 chain_results,
+                scope: "recent",
                 error,
             };
 
-            crate::metrics::VERIFIER_CHAINS_CHECKED.set(verification.chains_checked as i64);
-            if all_valid {
-                crate::metrics::CHAIN_INTEGRITY_VALID.set(1);
-                info!(
-                    chains = verification.chains_checked,
-                    "background verification passed"
-                );
-            } else {
-                crate::metrics::CHAIN_INTEGRITY_VALID.set(0);
-                if verification.error.is_some() {
-                    crate::metrics::VERIFIER_ERRORS_TOTAL.inc();
-                    warn!(
-                        chains = verification.chains_checked,
-                        error = verification.error.as_deref().unwrap_or_default(),
-                        "background verification failed before checking any chain"
-                    );
-                } else {
-                    warn!(
-                        chains = verification.chains_checked,
-                        "background verification found invalid chain(s)"
-                    );
-                }
-            }
-
-            *status.write().await = Some(verification);
+            publish_verification(&status, verification).await;
             tokio::time::sleep(interval).await;
         }
     });
+}
+
+/// Publish one verification status, keeping the metrics and log lines in
+/// step with the loop's own publishing.
+async fn publish_verification(status: &SharedVerificationStatus, verification: VerificationStatus) {
+    crate::metrics::VERIFIER_CHAINS_CHECKED.set(verification.chains_checked as i64);
+    if verification.all_valid {
+        crate::metrics::CHAIN_INTEGRITY_VALID.set(1);
+        info!(
+            chains = verification.chains_checked,
+            scope = verification.scope,
+            "verification passed"
+        );
+    } else {
+        crate::metrics::CHAIN_INTEGRITY_VALID.set(0);
+        warn!(
+            chains = verification.chains_checked,
+            scope = verification.scope,
+            error = verification.error.as_deref().unwrap_or_default(),
+            "verification found invalid chain(s) or could not run"
+        );
+    }
+    *status.write().await = Some(verification);
+}
+
+async fn run_tips_verification<R: LedgerRepository + 'static, P: EventPublisher + 'static>(
+    service: &ImmutableLedgerService<R, P>,
+) -> (Vec<ChainResult>, Option<String>) {
+    let entry_types = match service.get_distinct_entry_types().await {
+        Ok(types) => types,
+        Err(e) => {
+            warn!("tips verification failed to get entry types: {e}");
+            return (Vec::new(), Some(format!("failed to get entry types: {e}")));
+        }
+    };
+    let mut results = Vec::with_capacity(entry_types.len());
+    for entry_type in entry_types {
+        let result = match service.verify_chain_tip(&entry_type).await {
+            Ok(output) => ChainResult {
+                entry_type,
+                valid: output.chain_valid,
+                entries_checked: output.entries_checked,
+                failure_reason: output.failure_reason,
+            },
+            Err(e) => ChainResult {
+                entry_type,
+                valid: false,
+                entries_checked: 0,
+                failure_reason: format!("{e}"),
+            },
+        };
+        results.push(result);
+    }
+    (results, None)
 }
 
 async fn run_verification<R: LedgerRepository + 'static, P: EventPublisher + 'static>(
