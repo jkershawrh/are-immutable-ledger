@@ -193,8 +193,8 @@ mod tests {
     use super::run_verification;
     use crate::config::AppConfig;
     use crate::repository::{
-        ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput, LedgerEntryRecord, LedgerRepository,
-        OutboxRecord, QueryResult, RepositoryError, WriteResult,
+        ChainCheckpoint, ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput, LedgerEntryRecord,
+        LedgerRepository, OutboxRecord, QueryResult, RepositoryError, WriteResult,
     };
     use crate::service::{ImmutableLedgerService, NoopEventPublisher};
 
@@ -225,6 +225,18 @@ mod tests {
             _entry_type: &str,
         ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
             Err(RepositoryError::Unavailable)
+        }
+        async fn record_checkpoint(
+            &self,
+            _checkpoint: &ChainCheckpoint,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn get_checkpoint(
+            &self,
+            _entry_type: &str,
+        ) -> Result<Option<ChainCheckpoint>, RepositoryError> {
+            Ok(None)
         }
         async fn get_entries_by_type_paged(
             &self,

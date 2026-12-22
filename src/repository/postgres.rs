@@ -8,7 +8,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    ledger_written_payload, ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput,
+    ledger_written_payload, ChainCheckpoint, ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput,
     LedgerEntryRecord, LedgerRepository, LedgerWrittenPayloadInput, OutboxRecord, OutboxStatus,
     QueryResult, RepositoryError, WriteResult,
 };
@@ -546,6 +546,92 @@ impl LedgerRepository for PostgresLedgerRepository {
             entry_id: row.get("last_entry_id"),
             hash: row.get("last_hash"),
             position: row.get("last_position"),
+        }))
+    }
+
+    async fn record_checkpoint(&self, checkpoint: &ChainCheckpoint) -> Result<(), RepositoryError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        // Upsert, not overwrite-at-any-cost: a conflicting row that is not a
+        // contiguous extension is a repository error, so a replayed or
+        // misordered export can never silently narrow the recorded prefix.
+        let n = client
+            .execute(
+                "INSERT INTO are_ledger.ledger_checkpoints
+                     (entry_type, from_position, to_position, first_entry_id,
+                      first_entry_hash, last_entry_id, last_entry_hash,
+                      rows_archived, manifest_path, manifest_sha256, archived_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+                 ON CONFLICT (entry_type) DO UPDATE
+                     SET from_position = EXCLUDED.from_position,
+                         to_position = EXCLUDED.to_position,
+                         first_entry_id = EXCLUDED.first_entry_id,
+                         first_entry_hash = EXCLUDED.first_entry_hash,
+                         last_entry_id = EXCLUDED.last_entry_id,
+                         last_entry_hash = EXCLUDED.last_entry_hash,
+                         rows_archived = EXCLUDED.rows_archived,
+                         manifest_path = EXCLUDED.manifest_path,
+                         manifest_sha256 = EXCLUDED.manifest_sha256,
+                         archived_at = now()
+                     WHERE are_ledger.ledger_checkpoints.to_position
+                           = EXCLUDED.from_position - 1",
+                &[
+                    &checkpoint.entry_type,
+                    &checkpoint.from_position,
+                    &checkpoint.to_position,
+                    &checkpoint.first_entry_id,
+                    &checkpoint.first_entry_hash,
+                    &checkpoint.last_entry_id,
+                    &checkpoint.last_entry_hash,
+                    &checkpoint.rows_archived,
+                    &checkpoint.manifest_path,
+                    &checkpoint.manifest_sha256,
+                ],
+            )
+            .await
+            .map_err(map_db_err)?;
+        if n == 0 {
+            return Err(RepositoryError::Conflict(
+                "checkpoint upsert rejected: not a contiguous extension".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn get_checkpoint(
+        &self,
+        entry_type: &str,
+    ) -> Result<Option<ChainCheckpoint>, RepositoryError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        let row = client
+            .query_opt(
+                "SELECT entry_type, from_position, to_position, first_entry_id,
+                        first_entry_hash, last_entry_id, last_entry_hash,
+                        rows_archived, manifest_path, manifest_sha256
+                 FROM are_ledger.ledger_checkpoints
+                 WHERE entry_type = $1",
+                &[&entry_type],
+            )
+            .await
+            .map_err(map_db_err)?;
+        Ok(row.map(|row| ChainCheckpoint {
+            entry_type: row.get("entry_type"),
+            from_position: row.get("from_position"),
+            to_position: row.get("to_position"),
+            first_entry_id: row.get("first_entry_id"),
+            first_entry_hash: row.get("first_entry_hash"),
+            last_entry_id: row.get("last_entry_id"),
+            last_entry_hash: row.get("last_entry_hash"),
+            rows_archived: row.get("rows_archived"),
+            manifest_path: row.get("manifest_path"),
+            manifest_sha256: row.get("manifest_sha256"),
         }))
     }
 

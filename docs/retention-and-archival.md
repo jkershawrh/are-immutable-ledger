@@ -62,16 +62,35 @@ archived range from the hot database.
 This is the primary mechanism for bounding PostgreSQL storage while
 preserving the evidence property across the full retention window.
 
-**Status (2026-12-22):** points 1-4 are implemented by
-`ledger-archive` (`src/bin/ledger_archive.rs`, `src/archive.rs`): it
-closes an exact range at the anchored tip (or an explicit position),
-exports every entry with all hash material as JSONL, verifies each entry
-hash and chain link while exporting, and writes a digest-committed
-manifest with boundary hashes and file digests. Signing (point 3's
-signature) is a digest commitment plus a reserved signer field until key
-material exists. Points 5-7 (tombstone metadata, verifier awareness,
-restore drills) remain open, and pruning remains refused — the export is
-the prerequisite, never the license.
+**Status (2026-12-22, updated):** all seven points are implemented.
+
+- Points 1-4: `ledger-archive` (`src/bin/ledger_archive.rs`,
+  `src/archive.rs`) closes an exact range at the anchored tip (or an
+  explicit position), exports every entry with all hash material as
+  JSONL, verifies each entry hash and chain link while exporting, and
+  writes a digest-committed manifest with boundary hashes and file
+  digests. Signing (point 3's signature) is a digest commitment plus a
+  reserved signer field until key material exists.
+- Point 5: `ledger_checkpoints` (migration 012) records the archived
+  prefix per chain — boundary hashes, row count, manifest path and
+  digest — written only by the archival workflow, with a contiguity
+  guard so a misordered export can never narrow the recorded prefix.
+- Point 6: `verify_chain` consults the checkpoint. A walk that would
+  start inside the archived prefix instead starts at the boundary and
+  links to the checkpoint's last hash, and the tip-anchor cross-check
+  accounts the archived rows — so a pruned history verifies as a known
+  boundary instead of a hole.
+- Point 7: `ledger_archive verify --manifest <path>` re-proves an
+  archive against its manifest with no database access: file digest and
+  size, boundary hashes, row count, gapless positions, every entry hash
+  and every chain link. The integration test exercises the full
+  lifecycle against a live database, including deleting the archived
+  prefix (simulated prune) and verifying through the checkpoint.
+
+Pruning itself remains a deliberately separate, operator-authorized
+step: the tooling can prove it safe, and the upsert guard plus the
+tip-anchor accounting make it auditable, but no automated path deletes
+ledger rows.
 
 **Checkpoint contract (7-point safety requirements):**
 

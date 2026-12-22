@@ -616,6 +616,25 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
         let mut after_position = start_position - 1;
         let mut entries_checked: i64 = 0;
         let mut last_verified: Option<(Uuid, String)> = None;
+        // Archived-prefix awareness (retention-and-archival.md point 6): when
+        // a verified checkpoint exists for this chain, positions at or below
+        // its boundary are proven by the export manifest and may be pruned
+        // from the hot database. The online walk starts at the boundary and
+        // links to the checkpoint's last hash, so a pruned history verifies
+        // as a *known* boundary instead of failing predecessor lookup.
+        let mut archived_prefix: i64 = 0;
+        let checkpoint = self
+            .repo
+            .get_checkpoint(entry_type)
+            .await
+            .map_err(map_repo)?;
+        if let Some(checkpoint) = checkpoint.as_ref() {
+            if start_position <= checkpoint.to_position {
+                archived_prefix = checkpoint.rows_archived.max(0);
+                prev_hash = checkpoint.last_entry_hash.clone();
+                after_position = after_position.max(checkpoint.to_position);
+            }
+        }
 
         loop {
             let batch = self
@@ -702,7 +721,18 @@ impl<R: LedgerRepository + 'static, P: EventPublisher + 'static> ImmutableLedger
                 .await
                 .map_err(map_repo)?;
             if let Some(anchor) = anchor {
-                if entries_checked != anchor.position {
+                // A fully archived chain has no online entries: the
+                // checkpoint's boundary IS the tip the anchor names.
+                if entries_checked == 0 && archived_prefix > 0 {
+                    if let Some(cp) = checkpoint.as_ref() {
+                        last_verified = Some((cp.last_entry_id, cp.last_entry_hash.clone()));
+                    }
+                }
+                // The anchor counts every position ever written; a verified
+                // checkpoint accounts for the archived prefix, so the online
+                // walk plus the archive must still reach it.
+                let accounted = entries_checked + archived_prefix;
+                if accounted != anchor.position {
                     crate::metrics::LEDGER_CHAIN_VERIFY_FAILURE_TOTAL.inc();
                     return Ok(VerifyChainOutput {
                         chain_valid: false,
@@ -1028,6 +1058,9 @@ fn map_repo(err: RepositoryError) -> ServiceError {
             "the database cancelled the query, normally statement_timeout".to_string(),
         ),
         RepositoryError::QueryFailed(detail) => ServiceError::Internal(detail),
+        RepositoryError::Conflict(detail) => {
+            ServiceError::Internal(format!("repository conflict: {detail}"))
+        }
         RepositoryError::IdempotencyConflict => ServiceError::AlreadyExists(
             "idempotency_key already used with different entry content or metadata".to_string(),
         ),
@@ -1056,8 +1089,8 @@ mod tests {
     use crate::metrics;
     use crate::repository::InMemoryLedgerRepository;
     use crate::repository::{
-        ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput, LedgerEntryRecord, QueryResult,
-        WriteResult,
+        ChainCheckpoint, ChainTip, ChainTipAnchor, EntryQuery, EntryWriteInput, LedgerEntryRecord,
+        QueryResult, WriteResult,
     };
     use async_trait::async_trait;
     use chrono::Utc;
@@ -2164,6 +2197,18 @@ mod tests {
             // full audits of its data correctly report missing_tip_anchor.
             Ok(None)
         }
+        async fn record_checkpoint(
+            &self,
+            _checkpoint: &ChainCheckpoint,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn get_checkpoint(
+            &self,
+            _entry_type: &str,
+        ) -> Result<Option<ChainCheckpoint>, RepositoryError> {
+            Ok(None)
+        }
         async fn get_entries_by_type_paged(
             &self,
             entry_type: &str,
@@ -2295,6 +2340,18 @@ mod tests {
             _entry_type: &str,
         ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
             Err(self.error.clone())
+        }
+        async fn record_checkpoint(
+            &self,
+            _checkpoint: &ChainCheckpoint,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn get_checkpoint(
+            &self,
+            _entry_type: &str,
+        ) -> Result<Option<ChainCheckpoint>, RepositoryError> {
+            Ok(None)
         }
         async fn get_entries_by_type_paged(
             &self,
@@ -2436,6 +2493,18 @@ mod tests {
                 &self,
                 _entry_type: &str,
             ) -> Result<Option<ChainTipAnchor>, RepositoryError> {
+                Ok(None)
+            }
+            async fn record_checkpoint(
+                &self,
+                _checkpoint: &ChainCheckpoint,
+            ) -> Result<(), RepositoryError> {
+                Ok(())
+            }
+            async fn get_checkpoint(
+                &self,
+                _entry_type: &str,
+            ) -> Result<Option<ChainCheckpoint>, RepositoryError> {
                 Ok(None)
             }
             async fn get_entries_by_type_paged(

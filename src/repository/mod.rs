@@ -66,6 +66,25 @@ pub struct ChainTip {
 /// each accepted entry and is NOT derived from the entries afterwards. If
 /// entries are deleted out of band, the anchor keeps recording the position
 /// and hash the chain was known to have reached, so verification can detect
+/// The archived prefix of one chain: recorded only after a verified export
+/// (`ledger-archive`), read by the verifier so a pruned history remains a
+/// *known* boundary instead of a hole. `manifest_sha256` ties the row to the
+/// archive manifest that proves the prefix; the restore drill
+/// (`ledger-archive verify --manifest`) re-proves it against the files.
+#[derive(Debug, Clone)]
+pub struct ChainCheckpoint {
+    pub entry_type: String,
+    pub from_position: i64,
+    pub to_position: i64,
+    pub first_entry_id: Uuid,
+    pub first_entry_hash: String,
+    pub last_entry_id: Uuid,
+    pub last_entry_hash: String,
+    pub rows_archived: i64,
+    pub manifest_path: String,
+    pub manifest_sha256: String,
+}
+
 /// truncation instead of silently re-deriving a shorter "tip".
 #[derive(Debug, Clone)]
 pub struct ChainTipAnchor {
@@ -93,6 +112,11 @@ pub enum RepositoryError {
     /// survives to the caller instead of collapsing into "unavailable".
     #[error("repository query failed: {0}")]
     QueryFailed(String),
+    /// The statement was refused because it would violate an invariant the
+    /// caller must uphold (for example a checkpoint upsert that is not a
+    /// contiguous extension of the recorded prefix).
+    #[error("repository conflict: {0}")]
+    Conflict(String),
     #[error("chain integrity violation")]
     ChainIntegrityViolation,
     #[error("idempotency key conflict")]
@@ -177,6 +201,16 @@ pub trait LedgerRepository: Send + Sync {
         &self,
         entry_type: &str,
     ) -> Result<Option<ChainTipAnchor>, RepositoryError>;
+    /// Record (or contiguously extend) the archived prefix of one chain.
+    /// Only the archival workflow writes this, and only after a verified
+    /// export; callers must enforce contiguity (a new range starts at
+    /// `to_position + 1`) before calling.
+    async fn record_checkpoint(&self, checkpoint: &ChainCheckpoint) -> Result<(), RepositoryError>;
+    /// The recorded archived prefix of one chain, if any.
+    async fn get_checkpoint(
+        &self,
+        entry_type: &str,
+    ) -> Result<Option<ChainCheckpoint>, RepositoryError>;
     async fn get_entries_by_type_paged(
         &self,
         entry_type: &str,
@@ -226,6 +260,7 @@ struct Inner {
     entries: HashMap<Uuid, LedgerEntryRecord>,
     ordered_by_type: HashMap<String, Vec<Uuid>>,
     chain_tips: HashMap<String, ChainTip>,
+    checkpoints: HashMap<String, ChainCheckpoint>,
     idempotency_index: HashMap<(String, String), Uuid>,
     outbox: HashMap<Uuid, OutboxRecord>,
 }
@@ -406,6 +441,29 @@ impl LedgerRepository for InMemoryLedgerRepository {
             hash: tip.hash.clone(),
             position: tip.position,
         }))
+    }
+
+    async fn record_checkpoint(&self, checkpoint: &ChainCheckpoint) -> Result<(), RepositoryError> {
+        let mut guard = self.inner.write().await;
+        if let Some(existing) = guard.checkpoints.get(&checkpoint.entry_type) {
+            if existing.to_position != checkpoint.from_position - 1 {
+                return Err(RepositoryError::Conflict(
+                    "checkpoint upsert rejected: not a contiguous extension".to_string(),
+                ));
+            }
+        }
+        guard
+            .checkpoints
+            .insert(checkpoint.entry_type.clone(), checkpoint.clone());
+        Ok(())
+    }
+
+    async fn get_checkpoint(
+        &self,
+        entry_type: &str,
+    ) -> Result<Option<ChainCheckpoint>, RepositoryError> {
+        let guard = self.inner.read().await;
+        Ok(guard.checkpoints.get(entry_type).cloned())
     }
 
     async fn get_entries_by_type_paged(

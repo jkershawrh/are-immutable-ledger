@@ -23,6 +23,7 @@ use crate::repository::{LedgerRepository, RepositoryError};
 /// Batch size for the export walk - matches the verifier's own batch shape.
 pub const BATCH_SIZE: i64 = 500;
 
+#[derive(Debug, Clone)]
 pub struct ChainReport {
     pub entry_type: String,
     pub from_position: i64,
@@ -260,4 +261,220 @@ fn entry_json(entry: &crate::repository::LedgerEntryRecord) -> serde_json::Value
         "chain_position": entry.chain_position,
         "written_ts": entry.written_ts.to_rfc3339(),
     })
+}
+
+/// The restore drill (retention-and-archival.md point 7): re-prove an
+/// archive against its manifest with no database access at all. For every
+/// chain entry in the manifest this checks the file digest, the boundary
+/// hashes, the row count, the gapless position sequence, every entry's
+/// recomputed canonical hash, and every chain link. Passing this is the
+/// prerequisite for ever enabling prune: it proves the archive is
+/// independently recoverable, not just that the export once ran.
+#[derive(Debug)]
+pub struct ManifestVerification {
+    pub all_valid: bool,
+    pub chains: Vec<(String, bool, String)>,
+}
+
+pub async fn verify_manifest(
+    manifest_path: &std::path::Path,
+) -> anyhow::Result<ManifestVerification> {
+    let manifest_bytes = tokio::fs::read(manifest_path).await?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    let genesis = manifest["genesis_input_sha256"]
+        .as_str()
+        .context("manifest missing genesis_input_sha256")?
+        .to_string();
+    let dir = manifest_path
+        .parent()
+        .context("manifest has no parent directory")?;
+    let mut chains = Vec::new();
+    let mut all_valid = true;
+    for chain in manifest["chains"]
+        .as_array()
+        .context("manifest missing chains array")?
+    {
+        let entry_type = chain["entry_type"].as_str().unwrap_or_default().to_string();
+        let verdict = verify_manifest_chain(chain, dir, &genesis).await;
+        let (ok, reason) = match verdict {
+            Ok(()) => (true, String::new()),
+            Err(e) => {
+                all_valid = false;
+                (false, format!("{e:#}"))
+            }
+        };
+        chains.push((entry_type, ok, reason));
+    }
+    if chains.is_empty() {
+        anyhow::bail!("manifest contains no chains");
+    }
+    Ok(ManifestVerification { all_valid, chains })
+}
+
+async fn verify_manifest_chain(
+    chain: &serde_json::Value,
+    dir: &std::path::Path,
+    genesis: &str,
+) -> anyhow::Result<()> {
+    let file = dir.join(chain["file"].as_str().context("chain missing file")?);
+    let expected_sha = chain["file_sha256"]
+        .as_str()
+        .context("chain missing file_sha256")?;
+    let expected_rows = chain["rows"].as_i64().context("chain missing rows")?;
+    let expected_first_id = chain["first_entry_id"]
+        .as_str()
+        .context("chain missing first_entry_id")?;
+    let expected_first_hash = chain["first_entry_hash"]
+        .as_str()
+        .context("chain missing first_entry_hash")?;
+    let expected_last_id = chain["last_entry_id"]
+        .as_str()
+        .context("chain missing last_entry_id")?;
+    let expected_last_hash = chain["last_entry_hash"]
+        .as_str()
+        .context("chain missing last_entry_hash")?;
+    let from_position = chain["from_position"]
+        .as_i64()
+        .context("chain missing from_position")?;
+    if chain["verified"].as_bool() != Some(true) {
+        anyhow::bail!("manifest records verified: false for this chain");
+    }
+
+    let bytes = tokio::fs::read(&file)
+        .await
+        .with_context(|| format!("reading {}", file.display()))?;
+    let file_sha = hex_digest(&Sha256::digest(&bytes));
+    if file_sha != expected_sha {
+        anyhow::bail!("file digest mismatch for {}", file.display());
+    }
+    if chain["file_bytes"].as_u64() != Some(bytes.len() as u64) {
+        anyhow::bail!(
+            "file size mismatch for {}: manifest {}, file {}",
+            file.display(),
+            chain["file_bytes"],
+            bytes.len()
+        );
+    }
+
+    let mut prev_hash = genesis.to_string();
+    let mut rows: i64 = 0;
+    let mut first: Option<(String, String)> = None;
+    let mut last: Option<(String, String)> = None;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let entry: serde_json::Value = serde_json::from_slice(line)?;
+        let record = record_from_json(&entry)?;
+        let expected_position = from_position + rows;
+        if !verify_entry(&record, &prev_hash, expected_position) {
+            anyhow::bail!(
+                "verification failed at position {} (entry {})",
+                record.chain_position,
+                record.entry_id
+            );
+        }
+        prev_hash = record.entry_hash.clone();
+        rows += 1;
+        if first.is_none() {
+            first = Some((record.entry_id.to_string(), record.entry_hash.clone()));
+        }
+        last = Some((record.entry_id.to_string(), record.entry_hash.clone()));
+    }
+    if rows != expected_rows {
+        anyhow::bail!("row count mismatch: manifest {expected_rows}, file {rows}");
+    }
+    let (first_id, first_hash) = first.context("archive file is empty")?;
+    let (last_id, last_hash) = last.expect("rows checked above");
+    if first_id != expected_first_id || first_hash != expected_first_hash {
+        anyhow::bail!("first-entry boundary mismatch");
+    }
+    if last_id != expected_last_id || last_hash != expected_last_hash {
+        anyhow::bail!("last-entry boundary mismatch");
+    }
+    Ok(())
+}
+
+fn record_from_json(
+    entry: &serde_json::Value,
+) -> anyhow::Result<crate::repository::LedgerEntryRecord> {
+    use base64::Engine;
+    let dec = |v: &serde_json::Value| -> Result<Vec<u8>, base64::DecodeError> {
+        base64::engine::general_purpose::STANDARD.decode(v.as_str().unwrap_or_default())
+    };
+    Ok(crate::repository::LedgerEntryRecord {
+        entry_id: entry["entry_id"].as_str().context("entry_id")?.parse()?,
+        entry_type: entry["entry_type"]
+            .as_str()
+            .context("entry_type")?
+            .to_string(),
+        agent_id: entry["agent_id"].as_str().context("agent_id")?.to_string(),
+        content: dec(&entry["content_b64"])?,
+        content_type: entry["content_type"]
+            .as_str()
+            .context("content_type")?
+            .to_string(),
+        source_id: entry["source_id"]
+            .as_str()
+            .context("source_id")?
+            .to_string(),
+        correlation_id: entry["correlation_id"].as_str().map(String::from),
+        idempotency_key: entry["idempotency_key"].as_str().map(String::from),
+        input_hash: entry["input_hash"].as_str().map(String::from),
+        writer_signature: entry["writer_signature_b64"]
+            .as_str()
+            .map(|v| dec(&serde_json::Value::String(v.to_string())))
+            .transpose()?,
+        signer_key_reference: entry["signer_key_reference"].as_str().map(String::from),
+        attestation_report: entry["attestation_report_b64"]
+            .as_str()
+            .map(|v| dec(&serde_json::Value::String(v.to_string())))
+            .transpose()?,
+        hash_version: entry["hash_version"]
+            .as_str()
+            .context("hash_version")?
+            .to_string(),
+        entry_hash: entry["entry_hash"]
+            .as_str()
+            .context("entry_hash")?
+            .to_string(),
+        previous_hash: entry["previous_hash"]
+            .as_str()
+            .context("previous_hash")?
+            .to_string(),
+        chain_position: entry["chain_position"].as_i64().context("chain_position")?,
+        written_ts: chrono::DateTime::parse_from_rfc3339(
+            entry["written_ts"].as_str().context("written_ts")?,
+        )?
+        .with_timezone(&chrono::Utc),
+    })
+}
+
+/// Write the run manifest after all chain exports. Returns the path and the
+/// exact bytes written (the digest is taken over these, so a later
+/// `verify_manifest` or checkpoint record reproduces it).
+pub fn write_manifest(
+    out_dir: &std::path::Path,
+    genesis: &str,
+    chain_reports: &[ChainReport],
+) -> anyhow::Result<(PathBuf, Vec<u8>)> {
+    let exported_at = chrono::Utc::now();
+    let manifest = json!({
+        "manifest_version": 1,
+        "exported_at": exported_at.to_rfc3339(),
+        "genesis_input_sha256": genesis,
+        // Pruning remains refused until the archived-prefix tombstone and
+        // verifier-awareness requirements are exercised; this export is the
+        // prerequisite, never the license.
+        "prune_permitted": false,
+        "signer": serde_json::Value::Null,
+        "chains": chain_reports.iter().map(report_json).collect::<Vec<_>>(),
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_path = out_dir.join(format!(
+        "manifest-{}.json",
+        exported_at.format("%Y%m%dT%H%M%SZ")
+    ));
+    std::fs::write(&manifest_path, &manifest_bytes)?;
+    Ok((manifest_path, manifest_bytes))
 }

@@ -62,6 +62,31 @@ fn parse_args() -> Result<Args> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Restore drill: `ledger_archive verify --manifest <path>` re-proves an
+    // archive against its manifest with no database access.
+    if std::env::args().nth(1).as_deref() == Some("verify") {
+        let mut it = std::env::args().skip(2);
+        let mut manifest = None;
+        while let Some(flag) = it.next() {
+            match flag.as_str() {
+                "--manifest" => manifest = Some(it.next().context("missing value for --manifest")?),
+                other => anyhow::bail!("unknown flag {other}"),
+            }
+        }
+        let path = std::path::PathBuf::from(manifest.context("--manifest is required")?);
+        let report = are_immutable_ledger::archive::verify_manifest(&path).await?;
+        for (chain, ok, reason) in &report.chains {
+            if *ok {
+                println!("OK   {chain}");
+            } else {
+                println!("FAIL {chain}: {reason}");
+            }
+        }
+        if !report.all_valid {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let args = parse_args()?;
     let connection = std::env::var("ARE_LEDGER_DB_CONNECTION_STRING")
         .context("ARE_LEDGER_DB_CONNECTION_STRING is required")?;
@@ -140,26 +165,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    let exported_at = Utc::now();
-    let manifest = json!({
-        "manifest_version": 1,
-        "exported_at": exported_at.to_rfc3339(),
-        "genesis_input_sha256": genesis,
-        // Pruning remains refused until the archived-prefix tombstone and
-        // verifier-awareness requirements (retention-and-archival.md points
-        // 5-7) are implemented. This export is the prerequisite, never the
-        // license.
-        "prune_permitted": false,
-        "signer": serde_json::Value::Null,
-        "chains": chain_reports.iter().map(report_json).collect::<Vec<_>>(),
-    });
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let (manifest_path, manifest_bytes) =
+        are_immutable_ledger::archive::write_manifest(&args.out, &genesis, &chain_reports)?;
     let manifest_digest = are_immutable_ledger::archive::hex_digest(&manifest_bytes);
-    let manifest_path = args.out.join(format!(
-        "manifest-{}.json",
-        exported_at.format("%Y%m%dT%H%M%SZ")
-    ));
-    std::fs::write(&manifest_path, &manifest_bytes)?;
     println!(
         "manifest {} sha256 {}",
         manifest_path.display(),
