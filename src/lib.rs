@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod config;
 pub mod crypto;
 pub mod db_permissions;

@@ -215,6 +215,9 @@ def test_summary_preserves_filters_and_truncation_contract(monkeypatch):
         "page_token": "",
         "entry_type": "fleet.operation.verified",
         "from_ts": 100,
+        # A summary aggregates identity fields only; it must never fetch the
+        # TOASTed content column.
+        "omit_content": True,
     }
     assert response.json()["truncated"] is True
 

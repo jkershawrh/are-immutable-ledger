@@ -173,15 +173,23 @@ async def _run_sync(fn, *args, **kwargs):
     return await loop.run_in_executor(None, partial(fn, *args, **kwargs))
 
 
-async def _query_capped(max_entries=10000, **kwargs):
-    """Paginated query that stops after max_entries. Returns (entries, truncated)."""
+async def _query_capped(max_entries=10000, omit_content=False, **kwargs):
+    """Paginated query that stops after max_entries. Returns (entries, truncated).
+
+    ``omit_content=True`` skips the TOASTed content column entirely: aggregation
+    endpoints that never read content pay neither the transfer nor the payload
+    serialization, which on a dense unfiltered window is the difference between
+    a bounded summary and a gateway-wide timeout (observed 2026-12-21 against
+    the 75M-row infra01 table).
+    """
     c = get_client()
     entries = []
     page_token = ""
     page_size = min(500, max_entries)
     while True:
         page, next_token, _total = await _run_sync(
-            c.query_page, page_size=page_size, page_token=page_token, **kwargs
+            c.query_page, page_size=page_size, page_token=page_token,
+            omit_content=omit_content, **kwargs
         )
         entries.extend(page)
         if len(entries) >= max_entries:
@@ -425,7 +433,8 @@ async def get_summary(
     if agent_id: kwargs["agent_id"] = agent_id
     if from_ts is not None: kwargs["from_ts"] = from_ts
     if to_ts is not None: kwargs["to_ts"] = to_ts
-    entries, truncated = await _query_capped(max_entries=page_size, **kwargs)
+    # Aggregation only: never read content for a summary.
+    entries, truncated = await _query_capped(max_entries=page_size, omit_content=True, **kwargs)
     by_source = {}
     by_type = {}
     for e in entries:
@@ -458,7 +467,7 @@ async def get_chains(
     entry_type: str = Query(""), page_size: int = Query(10000)
 ):
     kwargs = {"entry_type": entry_type} if entry_type else {}
-    entries, truncated = await _query_capped(max_entries=page_size, **kwargs)
+    entries, truncated = await _query_capped(max_entries=page_size, omit_content=True, **kwargs)
     by_type = {}
     for e in entries:
         by_type.setdefault(e.entry_type, []).append(e)
