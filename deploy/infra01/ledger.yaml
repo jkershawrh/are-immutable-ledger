@@ -56,17 +56,35 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/pgsql/data
+            # /dev/shm sized for a database, not the 64 Mi container default.
+            # On 2026-12-21T23:02Z the live ledger wedged for 5.5 h: parallel
+            # query workers and autovacuum allocate dynamic shared memory
+            # through /dev/shm, exhausted the default, and the database
+            # stopped answering even SELECT 1 and authentication. The warning
+            # shot had been a 2026-12-19 VACUUM failure: "could not resize
+            # shared memory segment ... No space left on device". Recovery
+            # required a pod restart; the fleet's admission was closed the
+            # whole time.
+            - name: shm
+              mountPath: /dev/shm
           resources:
+            # Sized for a ~180 GB database, not the 512 Mi that ran it into a
+            # 31 % buffer hit ratio and the /dev/shm wedge. The node pool has
+            # hundreds of GiB; do not repeat the undersizing.
             requests:
-              cpu: 100m
-              memory: 256Mi
-            limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 8Gi
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: ledger-db-pvc
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
 ---
 apiVersion: v1
 kind: Service
@@ -99,7 +117,7 @@ spec:
     spec:
       containers:
         - name: gateway
-          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-ledger-gateway@sha256:ae3bada399bb4aaaca62a0db98adc968ce8581299e23fb646338be5bfeb304e2
+          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-ledger-gateway:latest
           env:
             - name: LEDGER_GRPC_ENDPOINT
               value: "localhost:9092"
@@ -157,7 +175,11 @@ spec:
               cpu: 500m
               memory: 4Gi
         - name: ledger-core
-          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-immutable-ledger@sha256:6e3b75434eb28c41428e33a1ea81c883a51c1bbae7d4bba07c91e8256f383946
+          # Reference the imagestream tag, not a frozen digest: the digest
+          # pins below were the running images of 2026-12-11 and went stale
+          # the same week. Build or pull the release you intend (see
+          # deploy/infra01/REBUILD.md) and let the tag resolve.
+          image: image-registry.openshift-image-registry.svc:5000/immutable-ledger/are-immutable-ledger:latest
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -173,6 +195,13 @@ spec:
               value: "9092"
             - name: ARE_LEDGER_HEALTH_PORT
               value: "8080"
+            # Count budget for the opt-in total_count. The v0.4.0 predicate
+            # rewrite brought dense-window counts down to a ~2.5 s median, but
+            # the budget is the difference between "slow page" and "page that
+            # nulls its count and stalls a strict consumer": 9500 ms stays
+            # under the 10 s statement_timeout with margin.
+            - name: ARE_LEDGER_TOTAL_COUNT_TIMEOUT_MS
+              value: "9500"
             # Kafka is not used by this deployment; the live ledger-core still
             # carries these placeholders because its config loader wants the
             # variables present.
@@ -213,11 +242,23 @@ spec:
           # TCP-only probe on the gateway cannot see a gRPC server that
           # answers but refuses.
           #
-          # ORDERING: do not apply the readinessProbe until the failing anchor
-          # has been resolved. While /readyz answers 503 this pod is NotReady,
-          # which removes the gateway Service endpoints and turns an invisible
-          # integrity failure into a total read outage. The livenessProbe is
-          # safe to apply on its own.
+          # ORDERING (superseded by the chain-tip startup pass, v0.4.x): the
+          # old guidance was to hold the readinessProbe back until a failing
+          # anchor was resolved, because /readyz answered 503 "chain
+          # verification failed" until the first full pass completed (~48 s
+          # on 7 chains). As of the tips startup pass, /readyz has a verified
+          # basis within milliseconds of start, fails closed while pending,
+          # and only reports ready on a status the verifier actually produced.
+          # On a fresh cluster with new chains this probe is safe from day
+          # one. ARE_LEDGER_READYZ_PENDING_OK=true restores the historical
+          # fail-open behaviour if an environment cannot tolerate it.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz
