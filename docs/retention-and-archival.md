@@ -62,6 +62,17 @@ archived range from the hot database.
 This is the primary mechanism for bounding PostgreSQL storage while
 preserving the evidence property across the full retention window.
 
+**Status (2026-12-22):** points 1-4 are implemented by
+`ledger-archive` (`src/bin/ledger_archive.rs`, `src/archive.rs`): it
+closes an exact range at the anchored tip (or an explicit position),
+exports every entry with all hash material as JSONL, verifies each entry
+hash and chain link while exporting, and writes a digest-committed
+manifest with boundary hashes and file digests. Signing (point 3's
+signature) is a digest commitment plus a reserved signer field until key
+material exists. Points 5-7 (tombstone metadata, verifier awareness,
+restore drills) remain open, and pruning remains refused — the export is
+the prerequisite, never the license.
+
 **Checkpoint contract (7-point safety requirements):**
 
 1. Close an exact chain range at a known hash and position.

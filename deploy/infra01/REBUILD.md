@@ -127,10 +127,15 @@ Deployments: `cascade-k8s`, `cascade-aap` (ingest), `cascade-memory`,
 On infra01 the entire chain existed on a single PVC with no backup; when the
 cluster expired, the evidence went with it. Minimum viable regime:
 
-1. Nightly `pg_dump --data-only are_ledger.ledger_entries` (or logical
-   export by chain-position watermark) to compressed object storage, with a
-   signed manifest recording the per-chain tip hash — the archive stays
-   independently verifiable.
+1. Nightly run of `ledger-archive` (built from this repo; see
+   `src/bin/ledger_archive.rs`) exporting entries older than a retention
+   horizon to JSONL with per-entry verification while walking, plus a
+   digest-committed manifest recording boundary hashes and file digests —
+   the archive stays independently verifiable. Then sync the archive
+   directory to object storage; a cluster expiry then costs a redeploy,
+   not the evidence. The integration test
+   (`tests/archive_export.rs`, `ARE_LEDGER_TEST_DATABASE_URL`) proves the
+   verify-while-exporting property against a live database.
 2. The checkpoint-archive-prune design (drafted 2026-12-22) then turns this
    into a retention policy: hot DB holds weeks, archive holds years.
 3. A cron/launchd job on the capture host **cannot** be the only copy of
